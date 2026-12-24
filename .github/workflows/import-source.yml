@@ -12,18 +12,18 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Import verified career prototype
+      - name: Import playable match v2
         run: |
           set -euo pipefail
-          unzip -t IceFaceoff-Unity-KHL-v1.zip
+          unzip -t IceFaceoff-Unity-KHL-v2.zip
           mkdir -p UnityProject
-          unzip -q -o IceFaceoff-Unity-KHL-v1.zip -d UnityProject
-          test -f UnityProject/Assets/Scripts/ClubManager.cs
+          unzip -q -o IceFaceoff-Unity-KHL-v2.zip -d UnityProject
+          test -f UnityProject/Assets/Scripts/MatchGame.cs
           test -f UnityProject/Assets/Resources/KHL/catalog.json
           test -f UnityProject/Assets/Resources/KHL/skater.fbx
           git add UnityProject
           if git diff --cached --quiet; then exit 0; fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -m 'Import KHL Unity career manager v1'
+          git commit -m 'Import playable Unity match and skinned hockey models v2'
           git push origin HEAD:main
