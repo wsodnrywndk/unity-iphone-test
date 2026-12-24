@@ -1,4 +1,4 @@
-name: Import Unity sources
+name: Import KHL Unity sources
 on:
   push:
     branches: [main]
@@ -12,17 +12,18 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Import the verified source archive into its own folder
+      - name: Import verified career prototype
         run: |
           set -euo pipefail
-          unzip -t IceLab-Unity63-source.zip
+          unzip -t IceFaceoff-Unity-KHL-v1.zip
           mkdir -p UnityProject
-          unzip -q -o IceLab-Unity63-source.zip -d UnityProject
-          test -f UnityProject/ProjectSettings/ProjectVersion.txt
-          test -f UnityProject/Assets/Scenes/IceLab.unity
+          unzip -q -o IceFaceoff-Unity-KHL-v1.zip -d UnityProject
+          test -f UnityProject/Assets/Scripts/ClubManager.cs
+          test -f UnityProject/Assets/Resources/KHL/catalog.json
+          test -f UnityProject/Assets/Resources/KHL/skater.fbx
           git add UnityProject
           if git diff --cached --quiet; then exit 0; fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -m 'Import Unity 6.3 Ice Lab project files'
+          git commit -m 'Import KHL Unity career manager v1'
           git push origin HEAD:main
