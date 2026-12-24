@@ -1,0 +1,28 @@
+name: Import Unity sources
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/import-source.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  import-source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Import the verified source archive into its own folder
+        run: |
+          set -euo pipefail
+          unzip -t IceLab-Unity63-source.zip
+          mkdir -p UnityProject
+          unzip -q -o IceLab-Unity63-source.zip -d UnityProject
+          test -f UnityProject/ProjectSettings/ProjectVersion.txt
+          test -f UnityProject/Assets/Scenes/IceLab.unity
+          git add UnityProject
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Import Unity 6.3 Ice Lab project files'
+          git push origin HEAD:main
