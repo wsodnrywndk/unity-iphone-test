@@ -12,7 +12,183 @@ public sealed class MatchGame : MonoBehaviour
     sealed class Skater
     {
         public GameObject root; public ClubManager.Player player; public int side,role; public Vector3 pos,vel,face;
-        public Transform left,right,shinL,shinR,armL,armR,torso; public Quaternion ql,qr,qsl,qsr,qal,qar,qt; public float phase,cool;
+        public HockeyMotion motion; public Vector3 prevPos,prevFace,releaseTarget; public float cool,releaseTime,releaseSpeed,releaseLift; public int pendingAction;
+    }
+    // Procedural animation over the original Blender skin. All coordinates are metres in
+    // player root-space. FK only for expressive joints, analytical IK for feet and hands.
+    sealed class HockeyMotion
+    {
+        readonly Transform model,hip,torso,head,stick;
+        readonly Transform[] bones;
+        readonly Quaternion[] bindQ; readonly Vector3[] bindP;
+        readonly Limb left,right,armLeft,armRight;
+        readonly Vector3 hipBind,stickBind,bladeOffset,lowerGrip,upperGrip;
+        readonly Quaternion stickBindRot;
+        readonly float handed,scale;
+        float phase,pace,sideLean,brake,charge,actionT=10f;
+        int action;
+        Vector3 lastVelocity;
+        public bool Ready {get;private set;}
+        sealed class Limb
+        {
+            public Transform a,b,c;public Vector3 endInB,restEnd;
+            public Quaternion restEndRot;public float lenA,lenB;
+            public Limb(Transform root,Transform first,Transform second,Transform end,Vector3 virtualEnd)
+            {
+                a=first;b=second;c=end;
+                Vector3 tip=end!=null?end.position:root.TransformPoint(virtualEnd);
+                endInB=b.InverseTransformPoint(tip);
+                restEnd=root.InverseTransformPoint(tip);
+                restEndRot=end!=null?Quaternion.Inverse(root.rotation)*end.rotation:Quaternion.identity;
+                lenA=Vector3.Distance(a.position,b.position);lenB=Vector3.Distance(b.position,tip);
+            }
+            public void Solve(Vector3 target,Vector3 hint,Quaternion endRot)
+            {
+                Vector3 start=a.position,d=target-start;
+                float raw=d.magnitude;if(raw<.0001f||lenA<.01f||lenB<.01f)return;
+                Vector3 axis=d/raw;float reach=Mathf.Clamp(raw,Mathf.Abs(lenA-lenB)+.003f,lenA+lenB-.004f);
+                Vector3 pole=Vector3.ProjectOnPlane(hint,axis);
+                if(pole.sqrMagnitude<.0001f)pole=Vector3.ProjectOnPlane(Vector3.forward,axis);
+                if(pole.sqrMagnitude<.0001f)pole=Vector3.ProjectOnPlane(Vector3.right,axis);
+                pole.Normalize();
+                float along=(lenA*lenA-lenB*lenB+reach*reach)/(2f*reach);
+                float height=Mathf.Sqrt(Mathf.Max(0,lenA*lenA-along*along));
+                Vector3 joint=start+axis*along+pole*height;
+                a.rotation=Quaternion.FromToRotation(b.position-start,joint-start)*a.rotation;
+                Vector3 goal=start+axis*reach;
+                b.rotation=Quaternion.FromToRotation(b.TransformPoint(endInB)-b.position,goal-b.position)*b.rotation;
+                if(c!=null)c.rotation=endRot;
+            }
+        }
+        static float Damp(float a,float b,float dt,float rate)=>Mathf.Lerp(a,b,1-Mathf.Exp(-rate*dt));
+        static float Smooth(float t){t=Mathf.Clamp01(t);return t*t*(3-2*t);}
+        public HockeyMotion(Transform root,Transform[] all,int seed,bool goalie)
+        {
+            model=root;hip=Joint(all,"Hip");torso=Joint(all,"Torso");head=Joint(all,"Head");stick=Joint(all,"Stick");
+            var tl=Joint(all,"Thigh_L");var tr=Joint(all,"Thigh_R");
+            var sl=Joint(all,"Shin_L");var sr=Joint(all,"Shin_R");var fl=Joint(all,"Skate_L");var fr=Joint(all,"Skate_R");
+            var al=Joint(all,"Arm_L");var ar=Joint(all,"Arm_R");var el=Joint(all,"Forearm_L");var er=Joint(all,"Forearm_R");
+            bones=new[]{hip,torso,head,stick,tl,tr,sl,sr,fl,fr,al,ar,el,er};
+            if(bones.Any(b=>b==null))return;
+            // Correct the model's imported forward/centre using the actual knee geometry.
+            // The pivot marks the player, not the centre of the extended hockey stick.
+            Transform imported=hip;while(imported.parent!=null&&imported.parent!=root)imported=imported.parent;
+            Vector3 forward=Vector3.ProjectOnPlane((sl.position+sr.position)-(tl.position+tr.position),root.up);
+            if(forward.sqrMagnitude>.01f&&Vector3.Dot(forward,root.forward)<0)
+                imported.RotateAround(hip.position,root.up,180);
+            imported.position-=Vector3.ProjectOnPlane(hip.position-root.position,root.up);
+            bindQ=bones.Select(b=>b.localRotation).ToArray();bindP=bones.Select(b=>b.localPosition).ToArray();
+            hipBind=root.InverseTransformPoint(hip.position);
+            stickBind=root.InverseTransformPoint(stick.position);
+            stickBindRot=Quaternion.Inverse(root.rotation)*stick.rotation;
+            handed=Mathf.Sign(root.InverseTransformPoint(tr.position).x-root.InverseTransformPoint(tl.position).x);
+            if(handed==0)handed=1;
+            scale=Vector3.Distance(tl.position,sl.position)/(goalie?.414f:.486f);
+            scale=Mathf.Clamp(scale,.7f,1.3f);
+            left=new Limb(root,tl,sl,fl,Vector3.zero);right=new Limb(root,tr,sr,fr,Vector3.zero);
+            // Source stick contact landmarks measured from the Blender vertices (blade and gloves).
+            bladeOffset=new Vector3(handed*.385f,-.779f,.699f)*scale;
+            lowerGrip=stickBind+new Vector3(handed*.008f,.035f,-.065f)*scale;
+            upperGrip=stickBind+new Vector3(-handed*.17f,.37f,-.22f)*scale;
+            if(goalie)upperGrip=root.InverseTransformPoint(el.position)+new Vector3(-handed*.06f,-.10f,.06f);
+            armLeft=new Limb(root,al,el,null,upperGrip);armRight=new Limb(root,ar,er,null,lowerGrip);
+            phase=seed*.173f;Ready=true;
+        }
+        public void Reset(){pace=sideLean=brake=charge=0;action=0;actionT=10;lastVelocity=Vector3.zero;}
+        public void Trigger(int kind){action=kind;actionT=0;}
+        void Restore()
+        {
+            for(int i=0;i<bones.Length;i++){bones[i].localPosition=bindP[i];bones[i].localRotation=bindQ[i];}
+        }
+        // Each skate contacts the ice for 66% of a cycle, then recovers with a short lift.
+        // The opposing 50% phase offset guarantees at least one support skate at all times.
+        Vector3 Foot(Limb limb,float t,float sign,float drive,float stop,float lean,out float toe,out float edge)
+        {
+            float u=Mathf.Repeat(t,1f);float push,lift,back;
+            if(u<.66f){float s=Smooth(u/.66f);push=s;back=s;lift=0;}
+            else {float r=(u-.66f)/.34f;push=1-Smooth(r);back=push;lift=Mathf.Sin(Mathf.PI*r)*.105f;}
+            float recover=Mathf.Clamp01(drive);
+            Vector3 offset=new Vector3(sign*(.04f+.29f*push*recover+.09f*stop),lift*recover,
+                (.10f-.40f*back)*recover-.06f*stop);
+            offset.x+=lean*.025f;
+            toe=sign*(9f+31f*push*recover+stop*44f);
+            edge=-sign*(4f+14f*push*recover)+lean*11;
+            return limb.restEnd+offset*scale;
+        }
+        public void Pose(Vector3 vel,Vector3 face,Vector3 puckLocal,float hold,bool possession,bool goalie,bool faceoff,float dt)
+        {
+            if(!Ready)return;dt=Mathf.Clamp(dt,0,.05f);Restore();
+            Vector3 v=model.InverseTransformDirection(vel);
+            float speed=vel.magnitude;
+            Vector3 accel=dt>.00001f?(vel-lastVelocity)/dt:Vector3.zero;lastVelocity=vel;
+            Vector3 localAccel=model.InverseTransformDirection(accel);
+            float target=Mathf.Clamp01((speed-.3f)/5.5f);pace=Damp(pace,target,dt,9);
+            sideLean=Damp(sideLean,Mathf.Clamp(localAccel.x/7.5f+v.x/10f,-1,1),dt,7);
+            float decel=speed>.6f?-Vector3.Dot(accel,vel.normalized):0;
+            brake=Damp(brake,Mathf.Clamp01((decel-2.5f)/5f),dt,10);
+            charge=Damp(charge,hold,dt,11);
+            if(pace>.035f)phase+=dt*Mathf.Lerp(.62f,1.78f,Mathf.Clamp01(speed/9f));
+            actionT+=dt;
+            float shoot=0,pass=0,poke=0,save=0;
+            if(action==1){shoot=actionT<.14f?Smooth(actionT/.14f):1-Smooth((actionT-.14f)/.48f);}
+            if(action==2){pass=actionT<.09f?Smooth(actionT/.09f):1-Smooth((actionT-.09f)/.27f);}
+            if(action==3)poke=actionT<.10f?Smooth(actionT/.10f):1-Smooth((actionT-.10f)/.27f);
+            if(action==4)save=actionT<.11f?Smooth(actionT/.11f):1-Smooth((actionT-.11f)/.65f);
+            float breath=Mathf.Sin(Time.time*2.1f+phase*.7f)*.006f;
+            float sway=Mathf.Sin(phase*2*Mathf.PI)*pace;
+            float knee=goalie?.08f+save*.25f:.035f+.075f*pace+.07f*brake+.04f*charge+(faceoff?.045f:0);
+            float weight=goalie?Mathf.Clamp(v.x*.02f,-.055f,.055f):sway*.045f+sideLean*.06f;
+            hip.position=model.TransformPoint(hipBind+new Vector3(weight,-knee+breath,goalie?-.015f:-.045f*pace));
+            hip.rotation=Quaternion.AngleAxis(-sideLean*9f,model.forward)*Quaternion.AngleAxis(sway*3f,model.up)*hip.rotation;
+            torso.rotation=Quaternion.AngleAxis(7*pace+5*brake+charge*8+(goalie?save*9:0),model.right)
+                *Quaternion.AngleAxis((charge*-22+shoot*34+pass*19)*handed,model.up)
+                *Quaternion.AngleAxis(-sideLean*9f-sway*3f,model.forward)*torso.rotation;
+            Vector3 look=Vector3.ProjectOnPlane(model.TransformDirection(puckLocal),model.up);
+            float lookYaw=look.sqrMagnitude>.05f?Mathf.Clamp(Vector3.SignedAngle(model.forward,look.normalized,model.up),-37,37):0;
+            head.rotation=Quaternion.AngleAxis(lookYaw*.64f,model.up)*Quaternion.AngleAxis(-4-7*pace,model.right)*head.rotation;
+            float lsign=Mathf.Sign(left.restEnd.x),rsign=Mathf.Sign(right.restEnd.x);if(lsign==0)lsign=-handed;if(rsign==0)rsign=handed;
+            float lt,le,rt,re;Vector3 lf,rf;
+            if(goalie){
+                float sh=Mathf.Clamp(v.x/3.8f,-1,1);
+                float walk=Mathf.Abs(sh)*Mathf.Sin(phase*2*Mathf.PI);
+                lf=left.restEnd+new Vector3(lsign*(.045f+save*.23f)+sh*.09f,.045f*Mathf.Max(0,walk)*(1-save),.025f*save)*scale;
+                rf=right.restEnd+new Vector3(rsign*(.045f+save*.23f)+sh*.09f,.045f*Mathf.Max(0,-walk)*(1-save),.025f*save)*scale;
+                lt=lsign*(8+save*55);rt=rsign*(8+save*55);le=lsign*save*10;re=rsign*save*10;
+            }else{
+                lf=Foot(left,phase,lsign,pace,brake,sideLean,out lt,out le);rf=Foot(right,phase+.5f,rsign,pace,brake,sideLean,out rt,out re);
+                if(faceoff){lf.z-=.07f;rf.z+=.07f;}
+            }
+            // Fix blade height in contact; the ankle/boot geometry follows exact segment lengths.
+            Quaternion lr=Quaternion.AngleAxis(lt,model.up)*Quaternion.AngleAxis(le*.55f,model.forward)*model.rotation*left.restEndRot;
+            Quaternion rr=Quaternion.AngleAxis(rt,model.up)*Quaternion.AngleAxis(re*.55f,model.forward)*model.rotation*right.restEndRot;
+            left.Solve(model.TransformPoint(lf),model.forward+model.right*lsign*(.15f+save*.6f),lr);
+            right.Solve(model.TransformPoint(rf),model.forward+model.right*rsign*(.15f+save*.6f),rr);
+            if(goalie){
+                // Goalie glove and blocker save pose; stick stays with blocker.
+                Vector3 gl=upperGrip+new Vector3(-handed*.10f*save,.14f*save,.10f*save);
+                Vector3 gr=lowerGrip+new Vector3(handed*.13f*save,-.16f*save,.10f*save);
+                armLeft.Solve(model.TransformPoint(gl),-model.right*handed-model.up*.25f,Quaternion.identity);
+                armRight.Solve(model.TransformPoint(gr),model.right*handed-model.up*.25f,Quaternion.identity);
+            }else{
+                // Stick, hands and torso share a single stroke. The blade approaches the puck
+                // for possession and stays low while skating; only the shot follow-through lifts it.
+                float sweep=handed*(-24*charge+38*shoot+22*pass+6*sway);
+                Quaternion yaw=Quaternion.AngleAxis(sweep,Vector3.up);
+                float follow=Mathf.Max(shoot-.37f,0);
+                Vector3 restBlade=stickBind+bladeOffset;
+                Vector3 blade=restBlade;
+                blade.x=Mathf.Lerp(restBlade.x,handed*.25f, possession?.82f:.34f)+handed*(.13f*sway-.20f*charge+.17f*shoot);
+                blade.y=restBlade.y+follow*.40f;
+                blade.z=Mathf.Lerp(restBlade.z,.88f,possession?.82f:.35f)+.17f*poke-.19f*charge+.08f*pass;
+                Vector3 pivot=blade-yaw*bladeOffset;
+                pivot=stickBind+Vector3.ClampMagnitude(pivot-stickBind,.30f);
+                Vector3 gl=pivot+yaw*(upperGrip-stickBind),gr=pivot+yaw*(lowerGrip-stickBind);
+                armLeft.Solve(model.TransformPoint(gl),-model.right*handed-model.up*.23f,Quaternion.identity);
+                armRight.Solve(model.TransformPoint(gr),model.right*handed-model.up*.20f,Quaternion.identity);
+                stick.position=model.TransformPoint(pivot);
+                stick.rotation=model.rotation*yaw*stickBindRot;
+            }
+        }
     }
     IceLab rink;ClubManager manager;Camera cam;Rigidbody puck;ClubManager.Team user,opp;
     Skater[] players=new Skater[12]; int selected=0,owner=-1,passTarget=-1,lastTouch=-1,userGoals=0,oppGoals=0,userShots=0,oppShots=0,period=1,aimFinger=-1,shotFinger=-1;
@@ -58,8 +234,8 @@ public sealed class MatchGame : MonoBehaviour
                 p.root=rink.PlayerModel(role==5?"goalie":"skater",t,variant,Vector3.zero,side==0?0:180);
                 if(p.root==null)throw new InvalidOperationException("Player model failed to import: "+t.name);
                 var all=p.root.GetComponentsInChildren<Transform>(true);
-                p.left=Joint(all,"Thigh_L");p.right=Joint(all,"Thigh_R");p.shinL=Joint(all,"Shin_L");p.shinR=Joint(all,"Shin_R");p.armL=Joint(all,"Arm_L");p.armR=Joint(all,"Arm_R");p.torso=Joint(all,"Torso");
-                p.ql=Rest(p.left);p.qr=Rest(p.right);p.qsl=Rest(p.shinL);p.qsr=Rest(p.shinR);p.qal=Rest(p.armL);p.qar=Rest(p.armR);p.qt=Rest(p.torso);
+                p.motion=new HockeyMotion(p.root.transform,all,side*6+role,role==5);
+                if(!p.motion.Ready)Debug.LogWarning("Missing original Blender rig: "+t.name);
                 players[side*6+role]=p;
             }
         }
@@ -67,7 +243,7 @@ public sealed class MatchGame : MonoBehaviour
         ResetFaceoff(); cam.fieldOfView=49; camAt=Vector3.zero;
         marker=TryMarker("Selected player marker",1.2f,new Color(.12f,.85f,.91f));
         puckMarker=TryMarker("Puck visibility marker",.46f,new Color(.13f,.27f,.39f));
-        Active=true; Debug.Log("MATCH READY: 12 skaters positioned");
+        Active=true; Debug.Log("MATCH READY: 12 skaters positioned; HOCKEY MOTION IK V3");
     }
     GameObject TryMarker(string name,float scale,Color color)
     {
@@ -81,13 +257,12 @@ public sealed class MatchGame : MonoBehaviour
         }catch(Exception ex){Debug.LogWarning("Optional marker: "+ex.Message);return null;}
     }
     static Transform Joint(Transform[] ts,string name)=>ts.FirstOrDefault(t=>t.name==name) ?? ts.FirstOrDefault(t=>t.name.StartsWith(name+"."));
-    static Quaternion Rest(Transform t)=>t==null?Quaternion.identity:t.localRotation;
     void ResetFaceoff()
     {
         Vector3[] basePos={new Vector3(0,0,-1.3f),new Vector3(-5.5f,0,-3.3f),new Vector3(5.5f,0,-3.3f),new Vector3(-5.1f,0,-10.5f),new Vector3(5.1f,0,-10.5f),new Vector3(0,0,-25.5f)};
         owner=-1; passTarget=-1; lastTouch=-1; releaseLock=.6f; faceoff=1.45f; selected=0; move=Vector2.zero;shooting=false;aimFinger=-1;shotFinger=-1; ++aiTimer;
         puck.isKinematic=false; puck.position=new Vector3(0,.08f,0);puck.linearVelocity=Vector3.zero;puck.angularVelocity=Vector3.zero;prevZ=0;
-        for(int i=0;i<players.Length;i++){var p=players[i];p.pos=basePos[p.role]*Dir(p.side);p.vel=Vector3.zero;p.face=Vector3.forward*Dir(p.side);p.root.transform.SetPositionAndRotation(p.pos,Quaternion.LookRotation(p.face));p.cool=0;}
+        for(int i=0;i<players.Length;i++){var p=players[i];p.pos=basePos[p.role]*Dir(p.side);p.vel=Vector3.zero;p.face=Vector3.forward*Dir(p.side);p.prevPos=p.pos;p.prevFace=p.face;p.root.transform.SetPositionAndRotation(p.pos,Quaternion.LookRotation(p.face));p.cool=0;p.pendingAction=0;p.releaseTime=0;p.motion?.Reset();}
         message="ВБРАСЫВАНИЕ";
     }
     void Update()
@@ -127,15 +302,22 @@ public sealed class MatchGame : MonoBehaviour
     {
         if(!Active||paused||ended)return;
         float dt=Time.fixedDeltaTime;
-        if(faceoff>0){faceoff-=dt;if(faceoff<=0){message="ИГРА";releaseLock=0;}return;}
-        if(goalBanner>0){goalBanner-=dt;if(goalBanner<=0){if(ot){Finish();return;}ResetFaceoff();}return;}
+        if(faceoff>0){foreach(var sk in players){sk.prevPos=sk.pos;sk.prevFace=sk.face;}faceoff-=dt;if(faceoff<=0){message="ИГРА";releaseLock=0;}return;}
+        if(goalBanner>0){foreach(var sk in players){sk.prevPos=sk.pos;sk.prevFace=sk.face;}goalBanner-=dt;if(goalBanner<=0){if(ot){Finish();return;}ResetFaceoff();}return;}
         elapsed+=dt;
         if(elapsed>=PeriodSeconds){if(period<3){period++;elapsed=0;ResetFaceoff();return;} if(userGoals!=oppGoals){Finish();return;}ot=true;elapsed=0;ResetFaceoff();return;}
         releaseLock=Mathf.Max(0,releaseLock-dt);aiTimer-=dt;
         Vector3 pp=puck.position;Vector3 focus=owner>=0?players[owner].pos:Flat(pp);
         int chaseHome=Nearest(focus,0),chaseAway=Nearest(focus,1);
         for(int i=0;i<players.Length;i++){
-            Skater p=players[i];p.cool=Mathf.Max(0,p.cool-dt);
+            Skater p=players[i];p.prevPos=p.pos;p.prevFace=p.face;p.cool=Mathf.Max(0,p.cool-dt);
+            if(p.pendingAction!=0){
+                if(owner!=i){p.pendingAction=0;}
+                else {p.releaseTime-=dt;if(p.releaseTime<=0){
+                    int kind=p.pendingAction;p.pendingAction=0;Release(i,p.releaseTarget,p.releaseSpeed,p.releaseLift);
+                    if(kind==1){if(p.side==0)userShots++;else oppShots++;message="БРОСОК";}else message="ПЕРЕДАЧА";
+                }}
+            }
             Vector3 desire=Vector3.zero;float speed=8.1f+(p.player.rating-75)*.045f;
             if(p.role==5){GuardGoal(p,pp,dt);continue;}
             if(i==selected){desire=new Vector3(move.x,0,move.y)*speed;}
@@ -169,7 +351,7 @@ public sealed class MatchGame : MonoBehaviour
             if(len<.76f && len>.001f){Vector3 n=d/len;float corr=(.76f-len)*.5f;a.pos+=n*corr;b.pos-=n*corr;
                 float relative=Vector3.Dot(a.vel-b.vel,n);if(relative<0){a.vel-=n*relative*.38f;b.vel+=n*relative*.38f;}}
         }
-        for(int i=0;i<players.Length;i++){Skater p=players[i];p.root.transform.SetPositionAndRotation(p.pos,Quaternion.LookRotation(p.face));Animate(p,dt);}
+        // Visual poses are updated at render cadence in LateUpdate; physics remains fixed-step.
         if(owner>=0){Skater p=players[owner];Vector3 ahead=p.face*.83f+Vector3.Cross(Vector3.up,p.face)*.25f;
             puck.position=p.pos+ahead+Vector3.up*.035f;puck.linearVelocity=p.vel*.85f;puck.angularVelocity=Vector3.up*3;}
         else{
@@ -184,7 +366,7 @@ public sealed class MatchGame : MonoBehaviour
                 Vector3 diff=pp-g.pos;
                 if(Mathf.Abs(diff.z)<.95f&&Mathf.Abs(diff.x)<.73f&&pp.y<1.22f&&puck.linearVelocity.z*Dir(side)<-.1f){
                     float quality=Mathf.Clamp01((g.player.rating-65)/45f+.35f);float danger=Mathf.Abs(diff.x)/.73f;
-                    if(UnityEngine.Random.value<quality*(1-danger*.42f)){puck.linearVelocity=new Vector3(Mathf.Sign(diff.x==0?.1f:diff.x)*5.8f,.25f,Dir(side)*12.8f);releaseLock=.38f;lastTouch=i;message="СЕЙВ";}
+                    if(UnityEngine.Random.value<quality*(1-danger*.42f)){puck.linearVelocity=new Vector3(Mathf.Sign(diff.x==0?.1f:diff.x)*5.8f,.25f,Dir(side)*12.8f);releaseLock=.38f;lastTouch=i;g.motion?.Trigger(4);message="СЕЙВ";}
                 }
             }
         }
@@ -212,40 +394,36 @@ public sealed class MatchGame : MonoBehaviour
         Vector3 wanted=new Vector3(x,0,ownZ+dir*deep);Vector3 old=g.pos;g.pos=Vector3.MoveTowards(g.pos,wanted,3.8f*dt);g.vel=(g.pos-old)/dt;
         Vector3 f=Flat(point-g.pos);if(f.sqrMagnitude>.2f)g.face=Vector3.RotateTowards(g.face,f.normalized,7*dt,0).normalized;
     }
-    void Animate(Skater p,float dt){
-        float amount=Mathf.Clamp01(p.vel.magnitude/7.8f);p.phase+=dt*(3.4f+amount*6.4f);
-        float wave=Mathf.Sin(p.phase), stride=wave*amount;float glide=Mathf.Abs(stride);
-        if(p.role==5){if(p.torso!=null)p.torso.localRotation=p.qt*Quaternion.Euler(7+amount*8,0,0);if(p.left!=null)p.left.localRotation=p.ql*Quaternion.Euler(0,0,-6-amount*9);if(p.right!=null)p.right.localRotation=p.qr*Quaternion.Euler(0,0,6+amount*9);return;}
-        if(p.left!=null)p.left.localRotation=p.ql*Quaternion.Euler(-9*amount+stride*20,0,-glide*14);
-        if(p.right!=null)p.right.localRotation=p.qr*Quaternion.Euler(-9*amount-stride*20,0,glide*14);
-        if(p.shinL!=null)p.shinL.localRotation=p.qsl*Quaternion.Euler(Mathf.Max(0,-stride)*21,0,0);
-        if(p.shinR!=null)p.shinR.localRotation=p.qsr*Quaternion.Euler(Mathf.Max(0,stride)*21,0,0);
-        if(p.torso!=null)p.torso.localRotation=p.qt*Quaternion.Euler(7*amount,0,-stride*5);
-        if(p.armL!=null)p.armL.localRotation=p.qal*Quaternion.Euler(stride*9,0,0);
-        if(p.armR!=null)p.armR.localRotation=p.qar*Quaternion.Euler(-stride*9,0,0);
-    }
     int Nearest(Vector3 point,int side){int start=side*6,b=start;float d=float.PositiveInfinity;for(int i=start;i<start+5;i++){float q=Dist(players[i].pos,point);if(q<d){d=q;b=i;}}return b;} // replaced below to avoid changing loop bound
     void SwitchPlayer(){if(owner>=0&&players[owner].side==0){selected=owner;return;}int best=-1;float dist=float.MaxValue;for(int i=0;i<5;i++){if(i==selected)continue;float d=Dist(players[i].pos,puck.position);if(d<dist){dist=d;best=i;}}if(best>=0)selected=best;}
     void Release(int i,Vector3 target,float speed,float lift){Skater p=players[i];Vector3 dir=Flat(target-p.pos).normalized;if(dir.sqrMagnitude<.1f)dir=p.face;owner=-1;lastTouch=i;p.cool=.65f;releaseLock=.19f;puck.position=p.pos+dir*.93f+Vector3.up*.065f;puck.linearVelocity=dir*speed+Vector3.up*lift;puck.angularVelocity=new Vector3(0,18,0);}
     void Shoot(int i,float power,bool human){
-        if(owner!=i)return;Skater p=players[i];int dir=Dir(p.side);float x=human?Mathf.Clamp(move.x*.72f,-.78f,.78f):UnityEngine.Random.Range(-.72f,.72f);
+        if(owner!=i||players[i].pendingAction!=0)return;Skater p=players[i];p.motion?.Trigger(1);int dir=Dir(p.side);float x=human?Mathf.Clamp(move.x*.72f,-.78f,.78f):UnityEngine.Random.Range(-.72f,.72f);
         if(human&&Mathf.Abs(move.x)<.12f)x=-Mathf.Sign(players[(1-p.side)*6+5].pos.x+.01f)*.52f;
-        passTarget=-1;Release(i,new Vector3(x,0,dir*(Goal+.12f)),power,Mathf.Lerp(.02f,1.1f,(power-22f)/17f)); if(p.side==0)userShots++;else oppShots++;message="БРОСОК";
+        passTarget=-1;p.pendingAction=1;p.releaseTime=.14f;p.releaseTarget=new Vector3(x,0,dir*(Goal+.12f));p.releaseSpeed=power;p.releaseLift=Mathf.Lerp(.02f,1.1f,(power-22f)/17f);p.cool=.65f;message="ЗАМАХ";
     }
     void Pass(int i,bool human){
-        if(owner!=i)return;Skater p=players[i];int best=-1;float score=-9999;int start=p.side*6;
+        if(owner!=i||players[i].pendingAction!=0)return;Skater p=players[i];int best=-1;float score=-9999;int start=p.side*6;
         Vector3 aim=human&&move.sqrMagnitude>.12f?new Vector3(move.x,0,move.y).normalized:Vector3.forward*Dir(p.side);
         for(int j=start;j<start+5;j++){if(j==i)continue;Vector3 dif=Flat(players[j].pos-p.pos);float d=dif.magnitude;if(d<1.8f)continue;float prog=Vector3.Dot(dif.normalized,aim)*6f-d*.14f;foreach(var guard in players)if(guard.side!=p.side&&guard.role!=5){float lane=Dist(guard.pos,p.pos+dif*Mathf.Clamp01(Vector3.Dot(Flat(guard.pos-p.pos),dif)/Mathf.Max(.1f,dif.sqrMagnitude)));if(lane<1.1f)prog-=1.4f;}if(prog>score){score=prog;best=j;}}
-        if(best<0)return;passTarget=best;Vector3 target=players[best].pos+players[best].vel*.32f;float speed=Mathf.Clamp(Dist(p.pos,target)*1.55f,11f,23f);Release(i,target,speed,0);message="ПЕРЕДАЧА";
+        if(best<0)return;p.motion?.Trigger(2);passTarget=best;Vector3 target=players[best].pos+players[best].vel*.32f;float speed=Mathf.Clamp(Dist(p.pos,target)*1.55f,11f,23f);p.pendingAction=2;p.releaseTime=.09f;p.releaseTarget=target;p.releaseSpeed=speed;p.releaseLift=0;p.cool=.42f;message="ПАС";
     }
-    void Poke(int i,bool human){Skater p=players[i];if(p.cool>0)return;p.cool=human?.42f:.85f;
+    void Poke(int i,bool human){Skater p=players[i];if(p.cool>0)return;p.cool=human?.42f:.85f;p.motion?.Trigger(3);
         if(owner>=0&&players[owner].side!=p.side&&Dist(players[owner].pos,p.pos)<(human?1.85f:1.30f)){
            int old=owner;Vector3 d=Flat(puck.position-players[old].pos);owner=-1;players[old].cool=.75f;passTarget=-1;lastTouch=i;releaseLock=.14f;puck.linearVelocity=d.normalized*6f+p.vel*.35f; message="ОТБОР";
         }else if(owner<0&&Dist(p.pos,puck.position)<1.32f){owner=i;lastTouch=i;if(p.side==0)selected=i;message="ПОДБОР";}
     }
     void GoalScored(bool home){message=home?"ГОООЛ!":"ГОЛ СОПЕРНИКА";goalBanner=2.4f;owner=-1;puck.linearVelocity*=.18f;puck.angularVelocity*=.2f;}
     void Finish(){ended=true;message="МАТЧ ЗАВЕРШЁН";puck.linearVelocity=Vector3.zero;foreach(var p in players)p.vel=Vector3.zero;}
-    void LateUpdate(){if(!Active)return;Vector3 target=(Flat(puck.position)*.62f+Human.pos*.38f);target.x=Mathf.Clamp(target.x,-4f,4f);target.z=Mathf.Clamp(target.z,-14f,14f);
+    void LateUpdate(){if(!Active)return;
+        float alpha=Mathf.Clamp01((Time.time-Time.fixedTime)/Mathf.Max(.001f,Time.fixedDeltaTime));
+        if(!paused&&!ended)foreach(var p in players){
+            Vector3 face=Vector3.Slerp(p.prevFace,p.face,alpha);if(face.sqrMagnitude<.001f)face=p.face;
+            p.root.transform.SetPositionAndRotation(Vector3.Lerp(p.prevPos,p.pos,alpha),Quaternion.LookRotation(face));
+            float hold=shooting&&p==Human&&owner==selected?Mathf.Clamp01(shotHold/.85f):0;
+            p.motion?.Pose(p.vel,face,p.root.transform.InverseTransformPoint(puck.position),hold,owner>=0&&p==players[owner],p.role==5,faceoff>0,Time.deltaTime);
+        }
+        Vector3 target=(Flat(puck.position)*.62f+Human.pos*.38f);target.x=Mathf.Clamp(target.x,-4f,4f);target.z=Mathf.Clamp(target.z,-14f,14f);
         camAt=Vector3.Lerp(camAt,target,1-Mathf.Exp(-Time.deltaTime*3.2f));cam.transform.position=camAt+new Vector3(0,23.0f,-24f);cam.transform.LookAt(camAt+new Vector3(0,0,5.5f));float aspect=(float)Screen.width/Mathf.Max(1,Screen.height);cam.fieldOfView=Mathf.Clamp(49+Mathf.Max(0,1.2f-aspect)*46,49,83);
         if(marker!=null)marker.transform.position=Human.pos+new Vector3(0,.026f,0);if(puckMarker!=null)puckMarker.transform.position=new Vector3(puck.position.x,.024f,puck.position.z);
     }
