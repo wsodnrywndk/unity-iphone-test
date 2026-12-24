@@ -4,6 +4,42 @@ using UnityEngine.Rendering;
 public sealed class IceLab : MonoBehaviour
 {
     private Rigidbody puck;
+    private ClubManager manager;
+    private GameObject skaterModel, goalieModel;
+    private BoxCollider goalieBlock;
+    public int Goals => goals;
+    public void ConfigureClub(ClubManager.Team home, ClubManager.Team away) {
+        if(skaterModel!=null) Destroy(skaterModel); if(goalieModel!=null) Destroy(goalieModel);
+        skaterModel=PlayerModel("skater",home,"home",new Vector3(-1.4f,0,7.0f),0);
+        goalieModel=PlayerModel("goalie",away,"away",new Vector3(0,0,18.8f),180);
+        if(goalieModel!=null) {
+            goalieBlock=goalieModel.AddComponent<BoxCollider>(); goalieBlock.center=new Vector3(0,.48f,0); goalieBlock.size=new Vector3(.54f,1.05f,.42f); goalieBlock.sharedMaterial=bumper;
+        }
+        ResetPuck();
+    }
+    GameObject PlayerModel(string asset,ClubManager.Team t,string variant,Vector3 position,float yaw) {
+        var source=Resources.Load<GameObject>("KHL/"+asset); if(source==null)return null;
+        var parent=new GameObject(asset+" "+t.name);
+        var obj=Instantiate(source,parent.transform);
+        var renderers=obj.GetComponentsInChildren<Renderer>();
+        if(renderers.Length==0){Destroy(parent);return null;}
+        Bounds bounds=renderers[0].bounds; foreach(var r in renderers)bounds.Encapsulate(r.bounds);
+        if(bounds.size.y>.001f){float scale=1.85f/bounds.size.y;obj.transform.localScale=Vector3.one*scale;obj.transform.localPosition=-new Vector3(bounds.center.x,bounds.min.y,bounds.center.z)*scale;}
+        Color main; ColorUtility.TryParseHtmlString(variant=="home"?t.homeColor:t.awayColor,out main);
+        Color accent; ColorUtility.TryParseHtmlString(t.accent,out accent);
+        Texture2D atlas=Resources.Load<Texture2D>("KHL/"+t.id+"_"+variant+"_atlas");
+        foreach(var rr in renderers){var mats=rr.sharedMaterials;
+            for(int i=0;i<mats.Length;i++){var orig=mats[i];string n=orig==null?"":orig.name;Color c=orig!=null&&orig.HasProperty("_Color")?orig.color:new Color(.1f,.14f,.19f);
+                bool torso=n.IndexOf("UniformBody",System.StringComparison.OrdinalIgnoreCase)>=0;
+                if(torso)c=Color.white;
+                else if(n.Contains("Uniform")||n.Contains("Helmet"))c=main;
+                else if(n.Contains("Accent"))c=accent;
+                var m=Mat(c,.32f);if(torso&&atlas!=null)m.SetTexture("_MainTex",atlas);
+                mats[i]=m;
+            }rr.sharedMaterials=mats;
+        }
+        parent.transform.position=position;parent.transform.rotation=Quaternion.Euler(0,yaw,0);return parent;
+    }
     private Camera view;
     private Material ice, white, blue, red, yellow, steel, black, crowd, dark;
     private Vector2 pointer;
@@ -113,9 +149,12 @@ public sealed class IceLab : MonoBehaviour
         var mesh=p.AddComponent<MeshCollider>(); mesh.sharedMesh=p.GetComponent<MeshFilter>().sharedMesh; mesh.convex=true; mesh.sharedMaterial=sliding;
         puck=p.AddComponent<Rigidbody>(); puck.mass=.165f; puck.linearDamping=.075f; puck.angularDamping=.09f; puck.collisionDetectionMode=CollisionDetectionMode.ContinuousDynamic; puck.interpolation=RigidbodyInterpolation.Interpolate; puck.constraints=RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationZ;
         prevZ=start.z;
+        manager=gameObject.AddComponent<ClubManager>();manager.Init(this);
     }
     private void Update()
     {
+        if(manager!=null&&!manager.Practice){dragging=false;return;}
+        if(goalieModel!=null){var posG=goalieModel.transform.position;posG.x=Mathf.Sin(Time.time*1.55f)*.63f;goalieModel.transform.position=posG;}
         bool begin=Input.GetMouseButtonDown(0), end=Input.GetMouseButtonUp(0);
         Vector2 pos=Input.mousePosition;
         if(Input.touchCount>0){
@@ -156,12 +195,14 @@ public sealed class IceLab : MonoBehaviour
     }
     private void OnGUI()
     {
+        if(manager!=null&&!manager.Practice)return;
         float u=Mathf.Clamp(Screen.height/540f,.7f,2.5f);
         var matrix=GUI.matrix; GUI.matrix=Matrix4x4.Scale(new Vector3(u,u,1));
         float w=Screen.width/u,h=Screen.height/u;
         var header=new GUIStyle(GUI.skin.box){fontSize=22,fontStyle=FontStyle.Bold,alignment=TextAnchor.MiddleCenter};
         var label=new GUIStyle(GUI.skin.label){fontSize=14,alignment=TextAnchor.MiddleCenter};
         GUI.Box(new Rect(w/2-155,12,310,56),"ICE LAB  /  GOALS "+goals+"    SHOTS "+shots,header);
+        if(manager!=null&&GUI.Button(new Rect(12,12,116,46),"CLUB MENU"))manager.EndPractice();
         GUI.Box(new Rect(w/2-145,h-108,290,31),status,label);
         if(GUI.Button(new Rect(w/2-70,h-65,140,46),"RESET PUCK")) ResetPuck();
         GUI.matrix=matrix;
