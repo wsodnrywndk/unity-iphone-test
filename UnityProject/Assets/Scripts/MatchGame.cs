@@ -8,11 +8,12 @@ public sealed class MatchGame : MonoBehaviour
 {
     const float HalfW=12.65f, HalfL=29.5f, Goal=IceLab.goalZ;
     const float PeriodSeconds=120f;
+    float PeriodLength=>ot?30f:PeriodSeconds;
     public bool Active {get;private set;}
     sealed class Skater
     {
         public GameObject root; public ClubManager.Player player; public int side,role; public Vector3 pos,vel,face;
-        public HockeyMotion motion; public Vector3 prevPos,prevFace,releaseTarget; public float cool,releaseTime,releaseSpeed,releaseLift; public int pendingAction;
+        public HockeyMotion motion; public Vector3 prevPos,prevFace,releaseTarget; public float cool,releaseTime,releaseSpeed,releaseLift,energy=1f,hitLock; public int pendingAction; public float penalty;
     }
     // Procedural animation over the original Blender skin. All coordinates are metres in
     // player root-space. FK only for expressive joints, analytical IK for feet and hands.
@@ -192,7 +193,17 @@ public sealed class MatchGame : MonoBehaviour
     }
     IceLab rink;ClubManager manager;Camera cam;Rigidbody puck;ClubManager.Team user,opp;
     Skater[] players=new Skater[12]; int selected=0,owner=-1,passTarget=-1,lastTouch=-1,userGoals=0,oppGoals=0,userShots=0,oppShots=0,period=1,aimFinger=-1,shotFinger=-1;
-    float elapsed,faceoff,releaseLock,aiTimer,shotHold,pauseTimer,goalBanner,prevZ;
+    float elapsed,faceoff,releaseLock,aiTimer,shotHold,pauseTimer,goalBanner,prevZ,whistleTimer;
+    float[] possessionTime=new float[2];
+    int[] saves=new int[2],hits=new int[2],offsides=new int[2],icings=new int[2],faceWins=new int[2],penalties=new int[2];
+    Vector3 pauseVelocity,pauseSpin;
+    Vector3 faceSpot,ruleSpot,previousPuck;
+    int icingSide=-1,delayedOffside=-1,saveAttempt=-1,faceInput=-1,camMode=0;
+    bool faceTap,periodBreak;
+    float intermission,faceDrop;
+    string lastWhistle="", periodSummary="";
+    Texture2D roundTex;
+    readonly Color[] mapColors={new Color(.24f,.81f,.94f),new Color(.95f,.39f,.32f)};
     bool paused,ended,shootRequested,passRequested,pokeRequested,switchRequested,shooting,ot;
     Vector2 move,joy;
     Vector3 camAt; string message="ВБРАСЫВАНИЕ"; Font font;Texture2D logoA,logoB; GameObject marker,puckMarker; Material markerMat;
@@ -241,9 +252,9 @@ public sealed class MatchGame : MonoBehaviour
         }
         // Position all skaters first; optional visual markers must never block match startup.
         ResetFaceoff(); cam.fieldOfView=49; camAt=Vector3.zero;
-        marker=TryMarker("Selected player marker",1.2f,new Color(.12f,.85f,.91f));
-        puckMarker=TryMarker("Puck visibility marker",.46f,new Color(.13f,.27f,.39f));
-        Active=true; Debug.Log("MATCH READY: 12 skaters positioned; HOCKEY MOTION IK V3");
+        marker=TryMarker("Selected player marker",12.8f,new Color(.12f,.85f,.91f));
+        puckMarker=TryMarker("Puck visibility marker",4.8f,new Color(.13f,.27f,.39f));
+        Active=true; Debug.Log("MATCH READY: 12 skaters positioned; ICE FACEOFF V4 MATCH SYSTEM");
     }
     GameObject TryMarker(string name,float scale,Color color)
     {
@@ -257,19 +268,125 @@ public sealed class MatchGame : MonoBehaviour
         }catch(Exception ex){Debug.LogWarning("Optional marker: "+ex.Message);return null;}
     }
     static Transform Joint(Transform[] ts,string name)=>ts.FirstOrDefault(t=>t.name==name) ?? ts.FirstOrDefault(t=>t.name.StartsWith(name+"."));
-    void ResetFaceoff()
+    void ResetFaceoff(){SetFaceoff(Vector3.zero);}
+    void SetFaceoff(Vector3 spot)
     {
-        Vector3[] basePos={new Vector3(0,0,-1.3f),new Vector3(-5.5f,0,-3.3f),new Vector3(5.5f,0,-3.3f),new Vector3(-5.1f,0,-10.5f),new Vector3(5.1f,0,-10.5f),new Vector3(0,0,-25.5f)};
-        owner=-1; passTarget=-1; lastTouch=-1; releaseLock=.6f; faceoff=1.45f; selected=0; move=Vector2.zero;shooting=false;aimFinger=-1;shotFinger=-1; ++aiTimer;
-        puck.isKinematic=false; puck.position=new Vector3(0,.08f,0);puck.linearVelocity=Vector3.zero;puck.angularVelocity=Vector3.zero;prevZ=0;
-        for(int i=0;i<players.Length;i++){var p=players[i];p.pos=basePos[p.role]*Dir(p.side);p.vel=Vector3.zero;p.face=Vector3.forward*Dir(p.side);p.prevPos=p.pos;p.prevFace=p.face;p.root.transform.SetPositionAndRotation(p.pos,Quaternion.LookRotation(p.face));p.cool=0;p.pendingAction=0;p.releaseTime=0;p.motion?.Reset();}
+        // Actual rink marks: neutral-zone dots ±6.2 x ±6 m, end-zone circles ±6.2 x ±20 m.
+        faceSpot=spot;owner=-1;passTarget=-1;lastTouch=-1;releaseLock=.6f;faceoff=2.1f;faceDrop=2.1f;faceInput=-1;
+        selected=players[0].penalty>0?1:0;move=Vector2.zero;shooting=false;aimFinger=-1;shotFinger=-1;faceTap=false;
+        icingSide=-1;delayedOffside=-1;saveAttempt=-1;whistleTimer=0;
+        SetPuckCarry(false);puck.position=spot+Vector3.up*.08f;puck.linearVelocity=Vector3.zero;puck.angularVelocity=Vector3.zero;prevZ=spot.z;previousPuck=puck.position;
+        for(int i=0;i<players.Length;i++){
+            var p=players[i];int d=Dir(p.side);float lane=p.role==1||p.role==3?-1:1;
+            if(p.role==5)p.pos=new Vector3(0,0,-d*25.5f);
+            else if(p.role==0||p.role==1&&players[p.side*6].penalty>0)p.pos=spot-new Vector3(0,0,d*1.0f);
+            else if(p.role<3)p.pos=spot+new Vector3(lane*3.4f,0,-d*2.3f);
+            else p.pos=spot+new Vector3(lane*3.7f,0,-d*6.6f);
+            p.pos.x=Mathf.Clamp(p.pos.x,-12,12);p.pos.z=Mathf.Clamp(p.pos.z,-25,25);
+            if(p.penalty>0){p.pos=Bench(p.side);p.root.SetActive(false);}
+            p.vel=Vector3.zero;p.face=p.role==5?Flat(spot-p.pos).normalized:Vector3.forward*d;
+            if(p.face.sqrMagnitude<.01f)p.face=Vector3.forward*d;
+            p.prevPos=p.pos;p.prevFace=p.face;p.root.transform.SetPositionAndRotation(p.pos,Quaternion.LookRotation(p.face));
+            p.cool=0;p.pendingAction=0;p.releaseTime=0;p.motion?.Reset();
+        }
         message="ВБРАСЫВАНИЕ";
+    }
+    void FaceoffDrop(){
+        int homeCenter=players[0].penalty>0?1:0,awayCenter=players[6].penalty>0?7:6;
+        float strength=.46f+(players[homeCenter].player.rating-players[awayCenter].player.rating)*.007f;
+        if(faceTap)strength+=.30f;
+        else if(faceInput==0)strength-=.16f;
+        else strength-=.18f;
+        bool home=UnityEngine.Random.value<Mathf.Clamp(strength,.12f,.88f);
+        int side=home?0:1;int center=home?homeCenter:awayCenter;int wing=side*6+(UnityEngine.Random.value<.5f?1:2);if(wing==center||players[wing].penalty>0){for(int j=side*6;j<side*6+5;j++)if(j!=center&&players[j].penalty<=0){wing=j;break;}}
+        faceWins[side]++;lastTouch=center;players[center].motion?.Trigger(2);
+        Vector3 dir=Flat(players[wing].pos-faceSpot).normalized;
+        puck.position=faceSpot+Vector3.up*.06f;puck.linearVelocity=dir*8.4f;puck.angularVelocity=Vector3.up*12;
+        passTarget=wing;releaseLock=.12f;message=home?"ВБРАСЫВАНИЕ ВЫИГРАНО":"ВБРАСЫВАНИЕ ПРОИГРАНО";
+    }
+    void StopPlay(string reason,Vector3 spot){
+        if(whistleTimer>0||goalBanner>0)return;
+        lastWhistle=reason;message=reason;ruleSpot=spot;whistleTimer=1.6f;move=Vector2.zero;shooting=false;aimFinger=shotFinger=-1;
+        owner=-1;passTarget=-1;icingSide=-1;delayedOffside=-1;
+        SetPuckCarry(false);puck.linearVelocity=Vector3.zero;puck.angularVelocity=Vector3.zero;
+        foreach(var p in players){p.vel=Vector3.zero;p.pendingAction=0;p.prevPos=p.pos;p.prevFace=p.face;}
+    }
+    Vector3 EndDot(int side,float x)=>new Vector3(x<0?-6.2f:6.2f,0,-Dir(side)*20f);
+    Vector3 NeutralDot(int side,float x)=>new Vector3(x<0?-6.2f:6.2f,0,Dir(side)*6f);
+    int TeamOfTouch()=>owner>=0?players[owner].side:lastTouch>=0?players[lastTouch].side:-1;
+    bool TeammateAhead(int side,int except){
+        int d=Dir(side);
+        for(int i=side*6;i<side*6+5;i++)if(i!=except&&players[i].penalty<=0&&players[i].pos.z*d>7.82f)return true;
+        return false;
+    }
+    bool Rules(Vector3 old,Vector3 now){
+        int team=TeamOfTouch();
+        if(delayedOffside>=0){
+            if(now.z*Dir(delayedOffside)<7.45f||!TeammateAhead(delayedOffside,-1))delayedOffside=-1;
+            else if(owner>=0&&players[owner].side==delayedOffside){
+                int s=delayedOffside;offsides[s]++;StopPlay("ВНЕ ИГРЫ",NeutralDot(s,now.x));return true;
+            }
+        }
+        if(team>=0){
+            int d=Dir(team);
+            if(old.z*d<=7.5f&&now.z*d>7.5f&&TeammateAhead(team,owner)){
+                if(owner>=0){offsides[team]++;StopPlay("ВНЕ ИГРЫ",NeutralDot(team,now.x));return true;}
+                delayedOffside=team;message="ОТЛОЖЕННЫЙ ОФСАЙД";
+            }
+        }
+        if(icingSide>=0&&owner<0){
+            int d=Dir(icingSide);
+            if(old.z*d<Goal&&now.z*d>=Goal&&Mathf.Abs(now.x)>1.08f){
+                int side=icingSide;
+                // Hybrid-style race: if attacking player is clearly first at the line, play continues.
+                float attacker=Dist(players[Nearest(now,side)].pos,now);
+                float defender=Dist(players[Nearest(now,1-side)].pos,now);
+                icingSide=-1;
+                if(defender<=attacker+.65f){icings[side]++;StopPlay("ПРОБРОС",EndDot(side,now.x));return true;}
+            }
+        }
+        return false;
+    }
+    void SetPuckCarry(bool carry){
+        if(puck==null||puck.isKinematic==carry)return;
+        if(carry){puck.collisionDetectionMode=CollisionDetectionMode.ContinuousSpeculative;puck.isKinematic=true;}
+        else{puck.isKinematic=false;puck.collisionDetectionMode=CollisionDetectionMode.ContinuousDynamic;}
+    }
+    void Acquire(int i){
+        owner=i;lastTouch=i;passTarget=-1;icingSide=-1;saveAttempt=-1;
+        if(players[i].side==0)selected=i;players[i].cool=.22f;
+        SetPuckCarry(true);message="ВЛАДЕНИЕ";
+    }
+    void CancelPossession(){
+        owner=-1;SetPuckCarry(false);icingSide=-1;saveAttempt=-1;
+    }
+    void PauseMatch(){
+        paused=!paused;
+        if(paused){pauseVelocity=puck.linearVelocity;pauseSpin=puck.angularVelocity;SetPuckCarry(true);move=Vector2.zero;shooting=false;}
+        else if(owner<0){SetPuckCarry(false);puck.linearVelocity=pauseVelocity;puck.angularVelocity=pauseSpin;}
+    }
+    Vector3 Bench(int side)=>new Vector3(side==0?-12.1f:12.1f,0,-Dir(side)*1.0f);
+    bool ShortHanded(int side)=>players.Any(p=>p!=null&&p.side==side&&p.penalty>0);
+    void Penalty(int i,string reason){
+        Skater p=players[i];if(p.role==5||p.penalty>0||ShortHanded(p.side))return;
+        p.penalty=12f;penalties[p.side]++;p.root.SetActive(false);p.pos=Bench(p.side);p.prevPos=p.pos;p.vel=Vector3.zero;p.pendingAction=0;
+        if(i==selected)selected=Nearest(puck.position,0);
+        StopPlay(reason+"  •  2 МИН",EndDot(p.side,puck.position.x));
+    }
+    void ClearMinor(int side){
+        for(int i=side*6;i<side*6+5;i++)if(players[i].penalty>0){players[i].penalty=0;players[i].pos=Bench(side);players[i].prevPos=players[i].pos;players[i].root.SetActive(true);break;}
     }
     void Update()
     {
         if(!Active)return;
-        if(Input.GetKeyDown(KeyCode.Escape))paused=!paused;
-        if(ended||paused){move=Vector2.zero;return;}
+        if(Input.GetKeyDown(KeyCode.Escape)&&!ended&&!periodBreak)PauseMatch();
+        if(ended||paused||periodBreak||whistleTimer>0||goalBanner>0){move=Vector2.zero;return;}
+        if(faceoff>0){
+            bool tap=Input.GetKeyDown(KeyCode.Space)||Input.GetKeyDown(KeyCode.F);
+            for(int i=0;i<Input.touchCount;i++){var touch=Input.GetTouch(i);if(touch.phase==TouchPhase.Began&&touch.position.x>Screen.width*.55f)tap=true;}
+            if(tap&&faceInput<0){faceInput=0;faceTap=faceoff<=.44f;}
+            return;
+        }
         if(Input.touchCount==0){
             move=new Vector2((Input.GetKey(KeyCode.D)||Input.GetKey(KeyCode.RightArrow)?1:0)-(Input.GetKey(KeyCode.A)||Input.GetKey(KeyCode.LeftArrow)?1:0),(Input.GetKey(KeyCode.W)||Input.GetKey(KeyCode.UpArrow)?1:0)-(Input.GetKey(KeyCode.S)||Input.GetKey(KeyCode.DownArrow)?1:0)); if(move.sqrMagnitude>1)move.Normalize();
             if(Input.GetKeyDown(KeyCode.Space)){shooting=true;shotHold=0;}
@@ -277,16 +394,17 @@ public sealed class MatchGame : MonoBehaviour
             if(Input.GetKeyDown(KeyCode.F))passRequested=true;
             if(Input.GetKeyDown(KeyCode.Q))pokeRequested=true;
             if(Input.GetKeyDown(KeyCode.E))switchRequested=true;
+            if(Input.GetKeyDown(KeyCode.C))camMode=(camMode+1)%3;
         }
         else{
             for(int i=0;i<Input.touchCount;i++){
                 Touch t=Input.GetTouch(i); Vector2 p=new Vector2(t.position.x/Screen.width,t.position.y/Screen.height);
                 if(t.phase==TouchPhase.Began){
-                    if(p.x<.42f && p.y<.58f){if(aimFinger<0){aimFinger=t.fingerId;joy=t.position;}}
-                    else if(p.x>.80f&&p.y<.47f){shotFinger=t.fingerId;shooting=true;shotHold=0;}
-                    else if(p.x>.62f&&p.y<.28f)passRequested=true;
-                    else if(p.x>.62f&&p.x<.80f&&p.y<.47f)pokeRequested=true;
-                    else if(p.x>.80f&&p.y>=.47f&&p.y<.64f)switchRequested=true;
+                    if(p.x<.48f && p.y<.57f){if(aimFinger<0){aimFinger=t.fingerId;joy=t.position;}}
+                    else if(p.x>.80f&&p.y>=.06f&&p.y<.44f){shotFinger=t.fingerId;shooting=true;shotHold=0;}
+                    else if(p.x>.58f&&p.x<=.80f&&p.y<.26f)passRequested=true;
+                    else if(p.x>.58f&&p.x<=.80f&&p.y>=.26f&&p.y<.45f)pokeRequested=true;
+                    else if(p.x>.80f&&p.y>=.45f&&p.y<.62f)switchRequested=true;
                 }
                 if(t.fingerId==aimFinger){if(t.phase==TouchPhase.Ended||t.phase==TouchPhase.Canceled){aimFinger=-1;move=Vector2.zero;}else move=Vector2.ClampMagnitude((t.position-joy)/(Mathf.Min(Screen.width,Screen.height)*.14f),1);}
                 if(t.fingerId==shotFinger&&(t.phase==TouchPhase.Ended||t.phase==TouchPhase.Canceled)){if(t.phase!=TouchPhase.Canceled)shootRequested=true;shotFinger=-1;shooting=false;}
@@ -302,23 +420,33 @@ public sealed class MatchGame : MonoBehaviour
     {
         if(!Active||paused||ended)return;
         float dt=Time.fixedDeltaTime;
-        if(faceoff>0){foreach(var sk in players){sk.prevPos=sk.pos;sk.prevFace=sk.face;}faceoff-=dt;if(faceoff<=0){message="ИГРА";releaseLock=0;}return;}
+        if(periodBreak){return;}
+        if(whistleTimer>0){whistleTimer-=dt;if(whistleTimer<=0)SetFaceoff(ruleSpot);return;}
+        if(faceoff>0){foreach(var sk in players){sk.prevPos=sk.pos;sk.prevFace=sk.face;}faceoff-=dt;if(faceoff<=0)FaceoffDrop();return;}
         if(goalBanner>0){foreach(var sk in players){sk.prevPos=sk.pos;sk.prevFace=sk.face;}goalBanner-=dt;if(goalBanner<=0){if(ot){Finish();return;}ResetFaceoff();}return;}
         elapsed+=dt;
-        if(elapsed>=PeriodSeconds){if(period<3){period++;elapsed=0;ResetFaceoff();return;} if(userGoals!=oppGoals){Finish();return;}ot=true;elapsed=0;ResetFaceoff();return;}
+        if(owner>=0)possessionTime[players[owner].side]+=dt;
+        if(elapsed>=PeriodLength){
+            if(period<3){periodBreak=true;periodSummary=period+" ПЕРИОД ЗАВЕРШЁН";SetPuckCarry(true);return;}
+            if(userGoals!=oppGoals){Finish();return;}
+            if(ot){Shootout();return;}
+            ot=true;periodBreak=true;periodSummary="ОВЕРТАЙМ";SetPuckCarry(true);return;
+        }
         releaseLock=Mathf.Max(0,releaseLock-dt);aiTimer-=dt;
         Vector3 pp=puck.position;Vector3 focus=owner>=0?players[owner].pos:Flat(pp);
         int chaseHome=Nearest(focus,0),chaseAway=Nearest(focus,1);
         for(int i=0;i<players.Length;i++){
-            Skater p=players[i];p.prevPos=p.pos;p.prevFace=p.face;p.cool=Mathf.Max(0,p.cool-dt);
+            Skater p=players[i];p.prevPos=p.pos;p.prevFace=p.face;p.cool=Mathf.Max(0,p.cool-dt);p.hitLock=Mathf.Max(0,p.hitLock-dt);
+            p.energy=Mathf.Clamp01(p.energy+dt*(p.vel.magnitude>6.8f?-.012f:.018f));
+            if(p.penalty>0){p.penalty=Mathf.Max(0,p.penalty-dt);if(p.penalty>0)continue;p.pos=Bench(p.side);p.prevPos=p.pos;p.root.SetActive(true);p.cool=.28f;}
             if(p.pendingAction!=0){
                 if(owner!=i){p.pendingAction=0;}
                 else {p.releaseTime-=dt;if(p.releaseTime<=0){
-                    int kind=p.pendingAction;p.pendingAction=0;Release(i,p.releaseTarget,p.releaseSpeed,p.releaseLift);
+                    int kind=p.pendingAction;p.pendingAction=0;Release(i,p.releaseTarget,p.releaseSpeed,p.releaseLift,kind);
                     if(kind==1){if(p.side==0)userShots++;else oppShots++;message="БРОСОК";}else message="ПЕРЕДАЧА";
                 }}
             }
-            Vector3 desire=Vector3.zero;float speed=8.1f+(p.player.rating-75)*.045f;
+            Vector3 desire=Vector3.zero;float speed=(8.1f+(p.player.rating-75)*.045f)*Mathf.Lerp(.79f,1f,p.energy);
             if(p.role==5){GuardGoal(p,pp,dt);continue;}
             if(i==selected){desire=new Vector3(move.x,0,move.y)*speed;}
             else{
@@ -331,51 +459,91 @@ public sealed class MatchGame : MonoBehaviour
                     if(distance<13f&&p.cool<=0){if(distance<7.5f||UnityEngine.Random.value<dt*1.2f){Shoot(i,Mathf.Lerp(26,37,UnityEngine.Random.value),false);}}
                     else if(p.cool<=0&&UnityEngine.Random.value<dt*.22f)Pass(i,false);
                 }
-                else if(chasing&&!own)target=focus;
+                else if(chasing&&!own){
+                    float lead=owner>=0?.28f:Mathf.Clamp(Dist(p.pos,focus)/Mathf.Max(6,puck.linearVelocity.magnitude),.08f,.42f);
+                    target=focus+Flat(owner>=0?players[owner].vel:puck.linearVelocity)*lead;
+                }
                 else {
                     float z;
                     float lane=(p.role==1||p.role==3)?-1:(p.role==2||p.role==4)?1:0;
                     if(p.role<3){z=own?focus.z+dir*(p.role==0?3.0f:5.2f):focus.z-dir*(p.role==0?3f:4.4f);}
                     else z=focus.z-dir*(own?9.5f:7.5f);
                     float x=lane*(p.role<3?6.7f:5.3f)+focus.x*.26f;
+                    // Stay onside during the breakout and maintain a compact defensive box.
+                    if(own&&focus.z*dir<7.75f&&z*dir>7.12f)z=dir*7.12f;
+                    if(delayedOffside==p.side)z=dir*6.35f;
+                    if(!own&&owner>=0){Vector3 ownGoal=GoalFor(1-p.side);x=Mathf.Lerp(x,Mathf.Clamp(focus.x,-7,7),.20f);z=Mathf.Lerp(z,ownGoal.z,.11f);}
                     target=new Vector3(x,0,Mathf.Clamp(z,-24.7f,24.7f));
                 }
                 Vector3 delta=Flat(target-p.pos); desire=delta.normalized*Mathf.Min(speed,delta.magnitude*2.0f);
                 if(!own&&owner>=0&&p.cool<=0&&Dist(p.pos,players[owner].pos)<1.3f&&players[owner].side!=p.side)Poke(i,false);
             }
+            if(whistleTimer>0)return;
             Skate(p,desire,dt,i==selected);
         }
         // Physical body separation; no teleport overlaps. Momentum stays continuous.
         for(int i=0;i<players.Length;i++)for(int j=i+1;j<players.Length;j++){
-            var a=players[i];var b=players[j];if(a.role==5||b.role==5)continue;Vector3 d=Flat(a.pos-b.pos);float len=d.magnitude;
-            if(len<.76f && len>.001f){Vector3 n=d/len;float corr=(.76f-len)*.5f;a.pos+=n*corr;b.pos-=n*corr;
-                float relative=Vector3.Dot(a.vel-b.vel,n);if(relative<0){a.vel-=n*relative*.38f;b.vel+=n*relative*.38f;}}
+            var a=players[i];var b=players[j];if(a.role==5||b.role==5||a.penalty>0||b.penalty>0)continue;Vector3 d=Flat(a.pos-b.pos);float len=d.magnitude;
+            if(len<.76f){Vector3 n=len>.001f?d/len:Vector3.right;float corr=(.76f-len)*.5f;a.pos+=n*corr;b.pos-=n*corr;
+                float relative=Vector3.Dot(a.vel-b.vel,n);if(relative<0){a.vel-=n*relative*.38f;b.vel+=n*relative*.38f;
+                    if(a.side!=b.side&&relative<-3.2f&&a.hitLock<=0&&b.hitLock<=0&&(owner==i||owner==j)){
+                        int tackler=owner==i?j:i;int victim=owner;hits[players[tackler].side]++;
+                        a.hitLock=b.hitLock=.8f;players[victim].cool=.45f;players[tackler].motion?.Trigger(3);
+                        Vector3 loose=players[victim].pos+players[victim].face*.54f;CancelPossession();
+                        puck.position=loose+Vector3.up*.07f;puck.linearVelocity=(players[victim].vel+players[tackler].vel)*.36f;
+                        lastTouch=tackler;releaseLock=.22f;message="СИЛОВОЙ ПРИЁМ";
+                    }
+                }}
         }
         // Visual poses are updated at render cadence in LateUpdate; physics remains fixed-step.
         if(owner>=0){Skater p=players[owner];Vector3 ahead=p.face*.83f+Vector3.Cross(Vector3.up,p.face)*.25f;
-            puck.position=p.pos+ahead+Vector3.up*.035f;puck.linearVelocity=p.vel*.85f;puck.angularVelocity=Vector3.up*3;}
+            SetPuckCarry(true);
+            Vector3 blade=p.pos+ahead+Vector3.up*.035f;
+            blade=RinkClamp(blade,.11f);puck.MovePosition(blade);}
         else{
             // Physical puck remains independently simulated until a stick can settle it.
+            if(saveAttempt>=0&&Dist(players[saveAttempt].pos,pp)>2.8f)saveAttempt=-1;
             if(releaseLock<=0 && pp.y<.34f){int best=-1;float closest=1.14f;
-              for(int i=0;i<players.Length;i++){var p=players[i];if(p.role==5||p.cool>0)continue;float d=Dist(p.pos,pp);float limit=i==passTarget?1.25f:1.04f;if(d<Mathf.Min(closest,limit)&&puck.linearVelocity.magnitude< (i==passTarget?22f:12.5f)){closest=d;best=i;}}
-              if(best>=0){owner=best;lastTouch=best;passTarget=-1;if(players[best].side==0)selected=best;players[best].cool=.3f;message="ВЛАДЕНИЕ";}
+              for(int i=0;i<players.Length;i++){var p=players[i];if(p.role==5||p.cool>0||p.penalty>0)continue;float d=Dist(p.pos,pp);float limit=i==passTarget?1.25f:1.04f;if(d<Mathf.Min(closest,limit)&&puck.linearVelocity.magnitude< (i==passTarget?22f:12.5f)){closest=d;best=i;}}
+              if(best>=0)Acquire(best);
             }
             // Goalie pad/blocker contact, save probability responds to positioning and skill.
             for(int side=0;side<2;side++){
-                int i=side*6+5;Skater g=players[i];if(lastTouch==i&&releaseLock>0)continue;
+                int i=side*6+5;Skater g=players[i];if(owner>=0||saveAttempt==i||lastTouch==i&&releaseLock>0)continue;
                 Vector3 diff=pp-g.pos;
                 if(Mathf.Abs(diff.z)<.95f&&Mathf.Abs(diff.x)<.73f&&pp.y<1.22f&&puck.linearVelocity.z*Dir(side)<-.1f){
-                    float quality=Mathf.Clamp01((g.player.rating-65)/45f+.35f);float danger=Mathf.Abs(diff.x)/.73f;
-                    if(UnityEngine.Random.value<quality*(1-danger*.42f)){puck.linearVelocity=new Vector3(Mathf.Sign(diff.x==0?.1f:diff.x)*5.8f,.25f,Dir(side)*12.8f);releaseLock=.38f;lastTouch=i;g.motion?.Trigger(4);message="СЕЙВ";}
+                    saveAttempt=i;float quality=Mathf.Clamp01((g.player.rating-65)/48f+.42f);float danger=Mathf.Abs(diff.x)/.73f;
+                    quality*=Mathf.Lerp(1.1f,.83f,Mathf.Clamp01(puck.linearVelocity.magnitude/42f));
+                    if(UnityEngine.Random.value<quality*(1-danger*.42f)){saves[side]++;icingSide=-1;g.motion?.Trigger(4);lastTouch=i;
+                        if(puck.linearVelocity.magnitude<18f&&Mathf.Abs(diff.x)<.42f){
+                            puck.position=g.pos+Vector3.up*.08f;StopPlay("ВРАТАРЬ НАКРЫЛ ШАЙБУ",EndDot(side,pp.x));return;
+                        }
+                        puck.linearVelocity=new Vector3(Mathf.Sign(diff.x==0?.1f:diff.x)*5.8f,.25f,Dir(side)*12.8f);releaseLock=.38f;message="СЕЙВ";}
                 }
             }
         }
-        pp=puck.position;
-        if(owner<0&&pp.y<1.20f&&Mathf.Abs(pp.x)<.88f){
-           if(prevZ<Goal&&pp.z>=Goal){userGoals++;GoalScored(true);}else if(prevZ>-Goal&&pp.z<=-Goal){oppGoals++;GoalScored(false);}
+        pp=owner>=0?players[owner].pos+players[owner].face*.83f:puck.position;
+        if(Rules(previousPuck,pp)){previousPuck=pp;prevZ=pp.z;return;}
+        if(owner<0){
+           int gd=prevZ<Goal&&pp.z>=Goal?1:prevZ>-Goal&&pp.z<=-Goal?-1:0;
+           if(gd!=0&&Mathf.Abs(pp.z-previousPuck.z)>.00001f){
+               float k=Mathf.Clamp01((gd*Goal-previousPuck.z)/(pp.z-previousPuck.z));
+               Vector3 crossing=Vector3.Lerp(previousPuck,pp,k);
+               if(crossing.y<1.19f&&Mathf.Abs(crossing.x)<.865f){
+                   int scoringSide=gd>0?0:1;
+                   if(delayedOffside==scoringSide){offsides[scoringSide]++;StopPlay("ГОЛ ОТМЕНЁН • ВНЕ ИГРЫ",NeutralDot(scoringSide,crossing.x));return;}
+                   if(gd>0)userGoals++;else oppGoals++;GoalScored(gd>0);
+               }
+           }
         }
-        prevZ=pp.z;
-        if(pp.y<-2||Mathf.Abs(pp.x)>15||Mathf.Abs(pp.z)>33){ResetFaceoff();}
+        prevZ=pp.z;previousPuck=pp;
+        if(pp.y<-2||Mathf.Abs(pp.x)>15||Mathf.Abs(pp.z)>33){StopPlay("ШАЙБА ВНЕ ПЛОЩАДКИ",new Vector3(pp.x<0?-6.2f:6.2f,0,Mathf.Abs(pp.z)>15?Mathf.Sign(pp.z)*20f:Mathf.Sign(pp.z)*6f));}
+    }
+    static Vector3 RinkClamp(Vector3 p,float inset){
+        float xx=Mathf.Abs(p.x),zz=Mathf.Abs(p.z);
+        float radius=7-inset;
+        if(xx>6&&zz>23){Vector2 d=new Vector2(xx-6,zz-23);d=Vector2.ClampMagnitude(d,radius);p.x=Mathf.Sign(p.x)*(6+d.x);p.z=Mathf.Sign(p.z)*(23+d.y);}
+        p.x=Mathf.Clamp(p.x,-13+inset,13-inset);p.z=Mathf.Clamp(p.z,-30+inset,30-inset);return p;
     }
     void Skate(Skater p,Vector3 desired,float dt,bool human)
     {
@@ -384,19 +552,30 @@ public sealed class MatchGame : MonoBehaviour
         Vector3 change=desired-v;float dot=moving&&speed>.2f?Vector3.Dot(desired.normalized,v.normalized):1;
         float accel=!moving?2.2f:dot<-.22f?8.5f:Mathf.Lerp(6.2f,3.3f,Mathf.Clamp01(speed/9f));
         v=Vector3.MoveTowards(v,desired,accel*dt);p.vel=Vector3.ClampMagnitude(v,9.4f);p.pos+=p.vel*dt;
-        p.pos.x=Mathf.Clamp(p.pos.x,-HalfW,HalfW);p.pos.z=Mathf.Clamp(p.pos.z,-HalfL,HalfL);
+        Vector3 old=p.pos;p.pos=RinkClamp(p.pos,.38f);
+        if((p.pos-old).sqrMagnitude>.000001f){Vector3 normal=(old-p.pos).normalized;float outward=Vector3.Dot(p.vel,normal);if(outward>0)p.vel-=normal*outward*.9f;}
         if(Mathf.Abs(p.pos.x)>HalfW-.01f)p.vel.x*=.4f;if(Mathf.Abs(p.pos.z)>HalfL-.01f)p.vel.z*=.4f;
         Vector3 face= moving?desired.normalized:p.vel.sqrMagnitude>.1f?p.vel.normalized:p.face;
         if(face.sqrMagnitude>.01f)p.face=Vector3.RotateTowards(p.face,face,Mathf.Lerp(5.6f,2.5f,Mathf.Clamp01(speed/9f))*dt,0).normalized;
     }
     void GuardGoal(Skater g,Vector3 point,float dt){int dir=Dir(g.side);float ownZ=-dir*Goal;float deep=1.1f;
-        float x=Mathf.Clamp(point.x*.27f,-.77f,.77f); if(Mathf.Abs(point.z-ownZ)<10&&Mathf.Abs(point.x)<6){x=Mathf.Clamp(point.x*.57f,-.92f,.92f);deep=1.55f;}
+        Vector3 pv=puck.linearVelocity;float travel=ownZ+dir*1.0f-point.z;
+        float intercept=(Mathf.Abs(pv.z)>.4f)?travel/pv.z:-1;
+        float predicted=intercept>0&&intercept<.75f?point.x+pv.x*intercept:point.x;
+        float x=Mathf.Clamp(predicted*.35f,-.77f,.77f); if(Mathf.Abs(point.z-ownZ)<10&&Mathf.Abs(point.x)<6){x=Mathf.Clamp(predicted*.76f,-.92f,.92f);deep=1.55f;}
         Vector3 wanted=new Vector3(x,0,ownZ+dir*deep);Vector3 old=g.pos;g.pos=Vector3.MoveTowards(g.pos,wanted,3.8f*dt);g.vel=(g.pos-old)/dt;
         Vector3 f=Flat(point-g.pos);if(f.sqrMagnitude>.2f)g.face=Vector3.RotateTowards(g.face,f.normalized,7*dt,0).normalized;
     }
-    int Nearest(Vector3 point,int side){int start=side*6,b=start;float d=float.PositiveInfinity;for(int i=start;i<start+5;i++){float q=Dist(players[i].pos,point);if(q<d){d=q;b=i;}}return b;} // replaced below to avoid changing loop bound
-    void SwitchPlayer(){if(owner>=0&&players[owner].side==0){selected=owner;return;}int best=-1;float dist=float.MaxValue;for(int i=0;i<5;i++){if(i==selected)continue;float d=Dist(players[i].pos,puck.position);if(d<dist){dist=d;best=i;}}if(best>=0)selected=best;}
-    void Release(int i,Vector3 target,float speed,float lift){Skater p=players[i];Vector3 dir=Flat(target-p.pos).normalized;if(dir.sqrMagnitude<.1f)dir=p.face;owner=-1;lastTouch=i;p.cool=.65f;releaseLock=.19f;puck.position=p.pos+dir*.93f+Vector3.up*.065f;puck.linearVelocity=dir*speed+Vector3.up*lift;puck.angularVelocity=new Vector3(0,18,0);}
+    int Nearest(Vector3 point,int side){int start=side*6,b=start;float d=float.PositiveInfinity;for(int i=start;i<start+5;i++){if(players[i].penalty>0)continue;float q=Dist(players[i].pos,point);if(q<d){d=q;b=i;}}return b;} // replaced below to avoid changing loop bound
+    void SwitchPlayer(){if(owner>=0&&players[owner].side==0){selected=owner;return;}int best=-1;float dist=float.MaxValue;for(int i=0;i<5;i++){if(i==selected||players[i].penalty>0)continue;float d=Dist(players[i].pos,puck.position);if(d<dist){dist=d;best=i;}}if(best>=0)selected=best;}
+    void Release(int i,Vector3 target,float speed,float lift,int kind){
+        Skater p=players[i];Vector3 contact=p.pos+p.face*.83f+Vector3.Cross(Vector3.up,p.face)*.25f;
+        Vector3 dir=Flat(target-contact).normalized;if(dir.sqrMagnitude<.1f)dir=p.face;
+        CancelPossession();lastTouch=i;p.cool=.50f;releaseLock=.17f;
+        puck.position=contact+Vector3.up*.065f;puck.linearVelocity=dir*speed+Vector3.up*lift+Flat(p.vel)*.18f;
+        puck.angularVelocity=new Vector3(0,18,0);
+        if(!ShortHanded(p.side)&&contact.z*Dir(p.side)<-.16f&&dir.z*Dir(p.side)>.65f)icingSide=p.side;
+    }
     void Shoot(int i,float power,bool human){
         if(owner!=i||players[i].pendingAction!=0)return;Skater p=players[i];p.motion?.Trigger(1);int dir=Dir(p.side);float x=human?Mathf.Clamp(move.x*.72f,-.78f,.78f):UnityEngine.Random.Range(-.72f,.72f);
         if(human&&Mathf.Abs(move.x)<.12f)x=-Mathf.Sign(players[(1-p.side)*6+5].pos.x+.01f)*.52f;
@@ -405,31 +584,59 @@ public sealed class MatchGame : MonoBehaviour
     void Pass(int i,bool human){
         if(owner!=i||players[i].pendingAction!=0)return;Skater p=players[i];int best=-1;float score=-9999;int start=p.side*6;
         Vector3 aim=human&&move.sqrMagnitude>.12f?new Vector3(move.x,0,move.y).normalized:Vector3.forward*Dir(p.side);
-        for(int j=start;j<start+5;j++){if(j==i)continue;Vector3 dif=Flat(players[j].pos-p.pos);float d=dif.magnitude;if(d<1.8f)continue;float prog=Vector3.Dot(dif.normalized,aim)*6f-d*.14f;foreach(var guard in players)if(guard.side!=p.side&&guard.role!=5){float lane=Dist(guard.pos,p.pos+dif*Mathf.Clamp01(Vector3.Dot(Flat(guard.pos-p.pos),dif)/Mathf.Max(.1f,dif.sqrMagnitude)));if(lane<1.1f)prog-=1.4f;}if(prog>score){score=prog;best=j;}}
+        for(int j=start;j<start+5;j++){if(j==i||players[j].penalty>0)continue;Vector3 dif=Flat(players[j].pos-p.pos);float d=dif.magnitude;if(d<1.8f)continue;float prog=Vector3.Dot(dif.normalized,aim)*6f-d*.14f;foreach(var guard in players)if(guard.side!=p.side&&guard.role!=5){float lane=Dist(guard.pos,p.pos+dif*Mathf.Clamp01(Vector3.Dot(Flat(guard.pos-p.pos),dif)/Mathf.Max(.1f,dif.sqrMagnitude)));if(lane<1.1f)prog-=1.4f;}if(prog>score){score=prog;best=j;}}
         if(best<0)return;p.motion?.Trigger(2);passTarget=best;Vector3 target=players[best].pos+players[best].vel*.32f;float speed=Mathf.Clamp(Dist(p.pos,target)*1.55f,11f,23f);p.pendingAction=2;p.releaseTime=.09f;p.releaseTarget=target;p.releaseSpeed=speed;p.releaseLift=0;p.cool=.42f;message="ПАС";
     }
-    void Poke(int i,bool human){Skater p=players[i];if(p.cool>0)return;p.cool=human?.42f:.85f;p.motion?.Trigger(3);
+    void Poke(int i,bool human){Skater p=players[i];if(p.cool>0||p.penalty>0)return;p.cool=human?.42f:.85f;p.motion?.Trigger(3);
+        if(human&&owner>=0&&players[owner].side!=p.side&&Dist(players[owner].pos,p.pos)>1.85f){
+            // Poke into a nearby opponent away from the puck is interference, not a free steal.
+            int other=Nearest(p.pos,1-p.side);
+            if(other!=owner&&Dist(players[other].pos,p.pos)<.83f&&p.vel.magnitude>4.4f&&!ShortHanded(p.side)){Penalty(i,"БЛОКИРОВКА");return;}
+        }
         if(owner>=0&&players[owner].side!=p.side&&Dist(players[owner].pos,p.pos)<(human?1.85f:1.30f)){
-           int old=owner;Vector3 d=Flat(puck.position-players[old].pos);owner=-1;players[old].cool=.75f;passTarget=-1;lastTouch=i;releaseLock=.14f;puck.linearVelocity=d.normalized*6f+p.vel*.35f; message="ОТБОР";
-        }else if(owner<0&&Dist(p.pos,puck.position)<1.32f){owner=i;lastTouch=i;if(p.side==0)selected=i;message="ПОДБОР";}
+           int old=owner;Vector3 d=Flat(puck.position-players[old].pos);CancelPossession();players[old].cool=.75f;passTarget=-1;lastTouch=i;releaseLock=.14f;puck.linearVelocity=d.normalized*6f+p.vel*.35f; message="ОТБОР";
+        }else if(owner<0&&Dist(p.pos,puck.position)<1.32f){Acquire(i);message="ПОДБОР";}
     }
-    void GoalScored(bool home){message=home?"ГОООЛ!":"ГОЛ СОПЕРНИКА";goalBanner=2.4f;owner=-1;puck.linearVelocity*=.18f;puck.angularVelocity*=.2f;}
-    void Finish(){ended=true;message="МАТЧ ЗАВЕРШЁН";puck.linearVelocity=Vector3.zero;foreach(var p in players)p.vel=Vector3.zero;}
+    void GoalScored(bool home){message=home?"ГОООЛ!":"ГОЛ СОПЕРНИКА";goalBanner=2.4f;if(ShortHanded(home?1:0)&&!ShortHanded(home?0:1))ClearMinor(home?1:0);CancelPossession();puck.linearVelocity*=.18f;puck.angularVelocity*=.2f;}
+    void Finish(){ended=true;CancelPossession();message="МАТЧ ЗАВЕРШЁН";puck.linearVelocity=Vector3.zero;SetPuckCarry(true);foreach(var p in players)p.vel=Vector3.zero;}
+    void Shootout(){
+        // Resolve a tied shortened overtime using a rating-weighted shootout result.
+        float home=Mathf.Clamp01(.5f+(user.attack-opp.goalie-opp.attack+user.goalie)*.009f);
+        if(UnityEngine.Random.value<home)userGoals++;else oppGoals++;
+        lastWhistle="ПОБЕДА ПО БУЛЛИТАМ";Finish();
+    }
     void LateUpdate(){if(!Active)return;
         float alpha=Mathf.Clamp01((Time.time-Time.fixedTime)/Mathf.Max(.001f,Time.fixedDeltaTime));
-        if(!paused&&!ended)foreach(var p in players){
+        if(!paused&&!ended&&!periodBreak)foreach(var p in players){
+            if(p.penalty>0)continue;
             Vector3 face=Vector3.Slerp(p.prevFace,p.face,alpha);if(face.sqrMagnitude<.001f)face=p.face;
             p.root.transform.SetPositionAndRotation(Vector3.Lerp(p.prevPos,p.pos,alpha),Quaternion.LookRotation(face));
             float hold=shooting&&p==Human&&owner==selected?Mathf.Clamp01(shotHold/.85f):0;
             p.motion?.Pose(p.vel,face,p.root.transform.InverseTransformPoint(puck.position),hold,owner>=0&&p==players[owner],p.role==5,faceoff>0,Time.deltaTime);
         }
         Vector3 target=(Flat(puck.position)*.62f+Human.pos*.38f);target.x=Mathf.Clamp(target.x,-4f,4f);target.z=Mathf.Clamp(target.z,-14f,14f);
-        camAt=Vector3.Lerp(camAt,target,1-Mathf.Exp(-Time.deltaTime*3.2f));cam.transform.position=camAt+new Vector3(0,23.0f,-24f);cam.transform.LookAt(camAt+new Vector3(0,0,5.5f));float aspect=(float)Screen.width/Mathf.Max(1,Screen.height);cam.fieldOfView=Mathf.Clamp(49+Mathf.Max(0,1.2f-aspect)*46,49,83);
+        if(faceoff>0||whistleTimer>0)target=faceoff>0?faceSpot:ruleSpot;
+        if(goalBanner>0)target=new Vector3(0,0,Mathf.Sign(prevZ)*24);
+        camAt=Vector3.Lerp(camAt,target,1-Mathf.Exp(-Time.deltaTime*3.2f));
+        Vector3 offset=goalBanner>0?new Vector3(9,8,-Mathf.Sign(prevZ)*13):camMode==1?new Vector3(0,30,-18):camMode==2?new Vector3(18,16,-23):new Vector3(0,23,-24);
+        Vector3 camGoal=camAt+offset;
+        cam.transform.position=Vector3.Lerp(cam.transform.position,camGoal,1-Mathf.Exp(-Time.deltaTime*5.5f));
+        Quaternion aim=Quaternion.LookRotation(camAt+new Vector3(0,0,goalBanner>0?Mathf.Sign(prevZ)*2.5f:camMode==2?2.5f:5.5f)-cam.transform.position);
+        cam.transform.rotation=Quaternion.Slerp(cam.transform.rotation,aim,1-Mathf.Exp(-Time.deltaTime*6f));
+        float aspect=(float)Screen.width/Mathf.Max(1,Screen.height);float fov=camMode==1?54:camMode==2?51:49;
+        cam.fieldOfView=Mathf.Clamp(fov+Mathf.Max(0,1.2f-aspect)*40,fov,83);
         if(marker!=null)marker.transform.position=Human.pos+new Vector3(0,.026f,0);if(puckMarker!=null)puckMarker.transform.position=new Vector3(puck.position.x,.024f,puck.position.z);
     }
     GUIStyle Txt(int size, Color c, TextAnchor align=TextAnchor.MiddleCenter,bool bold=false){GUIStyle s=new GUIStyle(GUI.skin.label){font=font,fontSize=size,alignment=align,fontStyle=bold?FontStyle.Bold:FontStyle.Normal};s.normal.textColor=c;return s;}
     void Fill(Rect r,Color c){var prev=GUI.color;GUI.color=c;GUI.DrawTexture(r,Texture2D.whiteTexture);GUI.color=prev;}
     void Label(Rect r,string s,int size,Color c, bool bold=false){GUI.Label(r,s,Txt(size,c,TextAnchor.MiddleCenter,bold));}
+    Texture2D Disc(){
+        if(roundTex!=null)return roundTex;
+        int dim=96;roundTex=new Texture2D(dim,dim,TextureFormat.RGBA32,false);
+        var pix=new Color[dim*dim];for(int y=0;y<dim;y++)for(int x=0;x<dim;x++){float d=Vector2.Distance(new Vector2(x,y),new Vector2(47.5f,47.5f))/47f;pix[y*dim+x]=new Color(1,1,1,Mathf.Clamp01((1-d)*45));}
+        roundTex.SetPixels(pix);roundTex.Apply();return roundTex;
+    }
+    void Circle(Rect r,Color c){Color old=GUI.color;GUI.color=c;GUI.DrawTexture(r,Disc(),ScaleMode.StretchToFill,true);GUI.color=old;}
     void Button(Rect r,string s,Color c){Fill(r,c);Label(r,s,Mathf.Clamp((int)(Screen.height*.038f),13,28),white,true);}
     Rect Zone(float x,float y,float w,float h)=>new Rect(Screen.width*x,Screen.height*(1-y-h),Screen.width*w,Screen.height*h);
     void OnGUI(){
@@ -442,25 +649,60 @@ public sealed class MatchGame : MonoBehaviour
             Rect back=new Rect(sw*.20f,sh*.68f,sw*.60f,sh*.10f);Fill(back,cyan);
             if(GUI.Button(back,"ВЕРНУТЬСЯ В МЕНЮ",Txt(sz,ui,TextAnchor.MiddleCenter,true))){manager.ReturnFromMatch();End();}
         }return;
-      }float w=Screen.width,h=Screen.height;int text=Mathf.Clamp((int)(h*.038f),13,28);float barH=h*.11f;Rect score=new Rect(w*.28f,8,w*.44f,barH);
+      }float w=Screen.width,h=Screen.height;int text=Mathf.Clamp((int)(Mathf.Min(w,h)*.039f),13,28);float barH=Mathf.Min(h*.11f,w*.16f);Rect score=new Rect(w*.27f,8,w*.46f,barH);
       Fill(score,ui);if(logoA!=null)GUI.DrawTexture(new Rect(score.x+8,score.y+4,barH*.9f,barH*.9f),logoA,ScaleMode.ScaleToFit);if(logoB!=null)GUI.DrawTexture(new Rect(score.xMax-barH*.9f-8,score.y+4,barH*.9f,barH*.9f),logoB,ScaleMode.ScaleToFit);
-      int clock=Mathf.Max(0,Mathf.CeilToInt((PeriodSeconds-elapsed)*10));string phase=ot?"ОТ":period+" П";
+      int clock=Mathf.Max(0,Mathf.CeilToInt((PeriodLength-elapsed)*10));string phase=ot?"ОТ":period+" П";
       Label(new Rect(w*.34f,8,w*.32f,barH*.58f),user.code+"  "+userGoals+" : "+oppGoals+"  "+opp.code,text+5,white,true);
       Label(new Rect(w*.34f,8+barH*.50f,w*.32f,barH*.46f),phase+"  •  "+(clock/60).ToString("00")+":"+(clock%60).ToString("00"),text-2,cyan,true);
       Fill(new Rect(12,12,w*.24f,h*.075f),ui);Label(new Rect(12,12,w*.24f,h*.075f),"#"+Human.player.number+"  "+Human.player.name,text-2,white,true);
-      if(GUI.Button(new Rect(w*.87f,10,w*.12f,h*.09f),paused?"ИГРА":"ПАУЗА",Txt(text,white,TextAnchor.MiddleCenter,true)))paused=!paused;
-      if(ended||paused){Fill(new Rect(w*.23f,h*.25f,w*.54f,h*.50f),ui);Label(new Rect(w*.25f,h*.27f,w*.50f,h*.09f),ended?"МАТЧ ЗАВЕРШЁН":"ПАУЗА",text+7,cyan,true);Label(new Rect(w*.25f,h*.37f,w*.50f,h*.10f),userGoals+" : "+oppGoals+"   •   БРОСКИ "+userShots+" : "+oppShots,text+5,white,true);
-        Rect r=new Rect(w*.31f,h*.53f,w*.38f,h*.09f);Fill(r,cyan);if(GUI.Button(r,ended?"ЗАСЧИТАТЬ РЕЗУЛЬТАТ":"ПРОДОЛЖИТЬ",Txt(text,ui,TextAnchor.MiddleCenter,true))){if(ended){manager.CompletePlayableMatch(userGoals,oppGoals,ot);End();}else paused=false;}
-        if(!ended){Rect quit=new Rect(w*.31f,h*.65f,w*.38f,h*.08f);Fill(quit,new Color(.23f,.3f,.4f));if(GUI.Button(quit,"ВЫЙТИ БЕЗ РЕЗУЛЬТАТА",Txt(text,white,TextAnchor.MiddleCenter,true))){manager.ReturnFromMatch();End();}}
+      if(GUI.Button(new Rect(w*.84f,10,w*.15f,barH*.60f),paused?"ИГРА":"II",Txt(text,white,TextAnchor.MiddleCenter,true))&&!periodBreak&&!ended)PauseMatch();
+      if(GUI.Button(new Rect(w*.84f,barH*.70f,w*.15f,barH*.50f),"КАМ "+(camMode+1),Txt(text-2,white,TextAnchor.MiddleCenter,true)))camMode=(camMode+1)%3;
+      float energy=Human.energy;Fill(new Rect(12,barH*.72f,w*.23f,5),ui);Fill(new Rect(12,barH*.72f,w*.23f*energy,5),cyan);
+      if(ended||paused||periodBreak){
+        Rect pane=new Rect(w*.13f,h*.18f,w*.74f,h*.65f);Fill(pane,ui);
+        Label(new Rect(pane.x,pane.y+8,pane.width,h*.075f),ended?"МАТЧ ЗАВЕРШЁН":periodBreak?periodSummary:"ПАУЗА",text+6,cyan,true);
+        Label(new Rect(pane.x,pane.y+h*.09f,pane.width,h*.075f),user.code+"  "+userGoals+" : "+oppGoals+"  "+opp.code,text+5,white,true);
+        string[] statNames={"БРОСКИ","СЕЙВЫ","СИЛОВЫЕ","ВНЕ ИГРЫ","ПРОБРОСЫ","ВБРАСЫВАНИЯ","ВЛАДЕНИЕ, %"};
+        int[] aStats={userShots,saves[0],hits[0],offsides[0],icings[0],faceWins[0],Mathf.RoundToInt(100*possessionTime[0]/Mathf.Max(1, possessionTime[0]+possessionTime[1]))};
+        int[] bStats={oppShots,saves[1],hits[1],offsides[1],icings[1],faceWins[1],Mathf.RoundToInt(100*possessionTime[1]/Mathf.Max(1, possessionTime[0]+possessionTime[1]))};
+        for(int i=0;i<statNames.Length;i++){float yy=pane.y+h*(.18f+i*.042f);Label(new Rect(pane.x+8,yy,pane.width*.23f,h*.045f),aStats[i].ToString(),text,white);Label(new Rect(pane.x+pane.width*.24f,yy,pane.width*.52f,h*.045f),statNames[i],text-2,white);Label(new Rect(pane.x+pane.width*.77f,yy,pane.width*.23f-8,h*.045f),bStats[i].ToString(),text,white);}
+        Rect r=new Rect(pane.x+pane.width*.12f,pane.y+h*.51f,pane.width*.76f,h*.075f);Fill(r,cyan);
+        if(GUI.Button(r,ended?"ЗАСЧИТАТЬ РЕЗУЛЬТАТ":periodBreak?"СЛЕДУЮЩИЙ ПЕРИОД":"ПРОДОЛЖИТЬ",Txt(text,ui,TextAnchor.MiddleCenter,true))){
+            if(ended){manager.CompletePlayableMatch(userGoals,oppGoals,ot);End();}
+            else if(periodBreak){if(!ot)period++;elapsed=0;periodBreak=false;foreach(var p in players)p.energy=Mathf.Min(1,p.energy+.35f);ResetFaceoff();}
+            else PauseMatch();
+        }
+        if(!ended&&!periodBreak){Rect quit=new Rect(pane.x+pane.width*.12f,pane.y+h*.595f,pane.width*.76f,h*.045f);if(GUI.Button(quit,"ВЫЙТИ БЕЗ РЕЗУЛЬТАТА",Txt(text-3,white,TextAnchor.MiddleCenter,true))){manager.ReturnFromMatch();End();}}
         return;
       }
-      Fill(new Rect(w*.33f,h*.14f,w*.34f,h*.07f),ui);Label(new Rect(w*.33f,h*.14f,w*.34f,h*.07f),message,text,goalBanner>0?cyan:white,true);
+      Fill(new Rect(w*.33f,h*.14f,w*.34f,h*.07f),ui);Label(new Rect(w*.26f,h*.135f,w*.48f,h*.07f),message,text,goalBanner>0||whistleTimer>0?cyan:white,true);
+      if(ShortHanded(0)||ShortHanded(1)){
+        int ps=ShortHanded(0)?0:1;float pt=players.Where(p=>p.side==ps).Max(p=>p.penalty);
+        int c=Mathf.CeilToInt(pt*10f);string pk=(ShortHanded(0)&&ShortHanded(1)?"4 НА 4":ps==0?opp.code+"  БОЛЬШИНСТВО":user.code+"  БОЛЬШИНСТВО")+"  "+(c/60)+":"+(c%60).ToString("00");
+        Rect power=new Rect(w*.27f,barH+8,w*.46f,Mathf.Max(22,h*.045f));Fill(power,new Color(.62f,.24f,.08f,.94f));Label(power,pk,text-2,white,true);
+      }
+      if(faceoff>0){
+        Rect r=new Rect(w*.30f,h*.34f,w*.40f,h*.11f);Fill(r,ui);
+        Label(r,faceoff>.44f?"ПРИГОТОВЬСЯ":"ЖМИ ПАС!",text+5,faceoff>.44f?white:cyan,true);
+        Fill(new Rect(r.x,r.yMax,r.width,6),ui);Fill(new Rect(r.x,r.yMax,r.width*Mathf.Clamp01(1-faceoff/faceDrop),6),cyan);
+      }
+      if(w>h*1.1f)DrawMiniMap(new Rect(w*.015f,h*.18f,w*.13f,h*.28f));
       // Actual touch input is handled independently of OnGUI, permitting simultaneous skating and passing.
-      float size=h*.29f;Rect joyRect=new Rect(w*.05f,h*.64f,size,size);Fill(joyRect,new Color(.06f,.15f,.23f,.66f));Fill(new Rect(joyRect.center.x-14+move.x*size*.25f,joyRect.center.y-14-move.y*size*.25f,28,28),cyan);
+      float size=Mathf.Min(h*.29f,w*.33f);
+      Vector2 center=new Vector2(w*.05f+size*.5f,h*.78f);
+      if(aimFinger>=0)center=new Vector2(Mathf.Clamp(joy.x,size*.5f,w*.49f-size*.3f),Mathf.Clamp(h-joy.y,h*.43f,h-size*.5f));
+      Rect joyRect=new Rect(center.x-size*.5f,center.y-size*.5f,size,size);Circle(joyRect,new Color(.08f,.17f,.25f,.60f));Circle(new Rect(center.x-size*.43f,center.y-size*.43f,size*.86f,size*.86f),new Color(.10f,.24f,.33f,.55f));
+      float knob=size*.30f;Circle(new Rect(center.x-knob/2+move.x*size*.30f,center.y-knob/2-move.y*size*.30f,knob,knob),cyan);
       Label(new Rect(joyRect.x,joyRect.yMax-22,joyRect.width,21),"КАТАНИЕ",text-3,white);
-      Button(Zone(.82f,.07f,.16f,.28f),owner==selected?"БРОСОК":"ОТБОР",new Color(.11f,.39f,.48f,.84f));
-      Button(Zone(.63f,.06f,.16f,.17f),"ПАС",ui);Button(Zone(.63f,.27f,.16f,.17f),"ОТБОР",ui);Button(Zone(.82f,.48f,.16f,.13f),"СМЕНА",ui);
-      if(shooting){Fill(new Rect(w*.82f,h*.62f,w*.16f,7),ui);Fill(new Rect(w*.82f,h*.62f,w*.16f*Mathf.Clamp01(shotHold/1.1f),7),cyan);}
+      Button(Zone(.82f,.07f,.16f,.34f),owner==selected?"БРОСОК":"ОТБОР",new Color(.11f,.39f,.48f,.84f));
+      Button(Zone(.60f,.06f,.19f,.18f),"ПАС",ui);Button(Zone(.60f,.27f,.19f,.17f),"ОТБОР",ui);Button(Zone(.82f,.48f,.16f,.13f),"СМЕНА",ui);
+      if(shooting){Fill(new Rect(w*.82f,h*.57f,w*.16f,7),ui);Fill(new Rect(w*.82f,h*.57f,w*.16f*Mathf.Clamp01(shotHold/1.1f),7),cyan);}
     }
-    void End(){Active=false;if(puck!=null)puck.isKinematic=false;foreach(var p in players)if(p!=null&&p.root!=null)Destroy(p.root);Destroy(marker);Destroy(puckMarker);Destroy(this);}
+    void DrawMiniMap(Rect r){
+        Fill(r,new Color(.025f,.05f,.08f,.83f));Fill(new Rect(r.x+3,r.y+3,r.width-6,r.height-6),new Color(.20f,.29f,.35f,.66f));
+        for(int i=-1;i<=1;i++){float y=r.center.y+i*r.height*.125f;Fill(new Rect(r.x+3,y,r.width-6,1),i==0?mapColors[1]:mapColors[0]);}
+        foreach(var p in players){if(p.penalty>0)continue;float x=r.center.x+p.pos.x/13f*(r.width*.46f),y=r.center.y-p.pos.z/30f*(r.height*.46f);float rad=p==Human?5:3;Fill(new Rect(x-rad,y-rad,rad*2,rad*2),mapColors[p.side]);}
+        Vector3 v=puck.position;Fill(new Rect(r.center.x+v.x/13f*r.width*.46f-2,r.center.y-v.z/30f*r.height*.46f-2,4,4),white);
+    }
+    void End(){Active=false;if(puck!=null)SetPuckCarry(false);foreach(var p in players)if(p!=null&&p.root!=null)Destroy(p.root);Destroy(marker);Destroy(puckMarker);if(roundTex!=null)Destroy(roundTex);Destroy(this);}
 }
