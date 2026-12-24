@@ -37,3 +37,11 @@
 
 
 Сезон 2026/27: состав конференций сверён с https://www.khl.ru/standings/ 24.12.2026. Средние атаки, защиты и вратарей рассчитаны по прежним неофициальным игровым оценкам. Экономика и игры симулятора вымышлены. Неофициальный фан-проект.
+
+## Real-time match physics v2
+- NHL rules 2024/25 rink and goal line dimensions: https://media.nhl.com/site/asset/public/ext/2024-25/2024-25Rules.pdf#page=12
+- NHL rules 2025/26 puck dimensions/mass: https://media.nhl.com/site/asset/public/ext/2025-26/2025-26Rules.pdf#page=36
+- Renaud et al., ice hockey skating sprint mechanics, peak 8.96 m/s and knee flexion: https://pubmed.ncbi.nlm.nih.gov/30200818/
+- NHL EDGE speed and shot benchmarks: https://www.nhl.com/news/nhl-edge-stats-frozen-frenzy-advanced-stats-preview-2026-27
+- 60x26m rink, 26.65m goal lines, 0.165kg 76.2x25.4mm rubber puck, continuous collision, acceleration/reversal limits, 9.4m/s max; passes 11–23m/s, wrist/charged shots 22–39m/s; 3 periods of 120 sec real time, accelerated clocks, overtime until goal. Rules simplified: no offsides, penalties, line changes or icing yet. 
+- Original Blender mesh assets upgraded to 14 actual weighted joints and a single skinned mesh per skater/goalie; weights are primarily rigid-part weights, not a full facial/cloth simulation. Procedural skating pose cycle based on stride and speed, with cloth/leather normal and roughness maps. Not photorealistic scans or AAA mocap. Independent Unity build and iPhone gameplay QA pending.

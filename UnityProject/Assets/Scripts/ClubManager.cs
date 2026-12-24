@@ -15,6 +15,8 @@ public class ClubManager : MonoBehaviour
     public Team Club => Teams[Mathf.Clamp(save==null?selected:save.club,0,Teams.Length-1)];
     public Team Opponent => Teams[NextOpponent()];
     public bool Practice {get; private set;}
+    public bool MatchActive {get;private set;}
+    int forcedHome=-1,forcedAway=-1;bool forcedOT;
     Career save; IceLab lab; int selected=9, conf=0, tab=0, page=0; bool picking=true;
     float switched; Font font; GUIStyle heading, smaller, body, button, stat, center;
     readonly Dictionary<string,Texture2D> images=new Dictionary<string,Texture2D>();
@@ -45,7 +47,7 @@ public class ClubManager : MonoBehaviour
         DrawRect(new Rect(0,0,W,80),new Color(.02f,.04f,.075f));DrawRect(new Rect(0,79,W,2),mint);Label(new Rect(28,4,420,43),"ICE FACEOFF",30,Color.white,true);Label(new Rect(30,45,420,23),"КАРЬЕРА • СЕЗОН 2026/27",16,muted,true); Label(new Rect(970,4,280,65),"UNITY 6.3  /  KHL",20,mint,true,TextAnchor.MiddleRight);
     }
     void OnGUI(){
-        if(Teams==null||Practice)return;
+        if(Teams==null||Practice||MatchActive)return;
         float scale=Mathf.Min(Screen.width/W,Screen.height/H);var old=GUI.matrix;
         GUI.matrix=Matrix4x4.TRS(new Vector3((Screen.width-W*scale)*.5f,(Screen.height-H*scale)*.5f,0),Quaternion.identity,new Vector3(scale,scale,1));
         Background();
@@ -94,12 +96,12 @@ public class ClubManager : MonoBehaviour
         string[] tactics={"Баланс","Атака","Защита"};Label(new Rect(829,350,240,32),"ТАКТИКА",18,muted,true);
         if(Btn(new Rect(829,387,387,53),tactics[save.tactic]+"  ›")){save.tactic=(save.tactic+1)%3;Store();}
         Label(new Rect(827,446,390,28),save.practiceBonus>0?"Бонус тренировки: +"+save.practiceBonus:"Тренировка: бонус ещё не получен",17,mint);
-        if(Btn(new Rect(28,502,475,64),save.champion>=0?"НАЧАТЬ НОВЫЙ СЕЗОН":"СИМУЛИРОВАТЬ МАТЧ",true)){
+        if(Btn(new Rect(28,502,475,64),save.champion>=0?"НАЧАТЬ НОВЫЙ СЕЗОН":"ИГРАТЬ МАТЧ 3D",true)){
             if(save.champion>=0){save.season++;save.round=0;save.playoffRound=0;save.champion=-1;save.series=null;save.standings=Enumerable.Range(0,Teams.Length).Select(_=>new Record()).ToArray();save.practiceRound=-1;save.practiceBonus=0;save.last="Новый сезон";Store();}
-            else Advance();
+            else if(CanPlay())BeginPlayableMatch();else Advance();
         }
         if(Btn(new Rect(516,502,330,64),"ТРЕНИРОВКА 3D",false,save.champion<0)){BeginPractice();}
-        if(Btn(new Rect(859,502,391,64),"СИМУЛИРОВАТЬ 7 ТУРОВ",false,save.champion<0)){for(int i=0;i<7&&save.champion<0;i++) Advance();}
+        if(Btn(new Rect(859,502,391,64),"СИМУЛИРОВАТЬ МАТЧ",false,save.champion<0)){Advance();}
         Label(new Rect(35,574,1210,29),save.news,19,muted);
     }
     void Roster(){
@@ -145,11 +147,22 @@ public class ClubManager : MonoBehaviour
         save.fans=Mathf.Clamp(save.fans+(win?1.1f:-.7f),10,100);float gain=(h==save.club?2.1f+save.facility*.45f+save.fans*.015f:1.2f)+(win?.8f:0)-1.4f;save.cash=Mathf.Max(0,save.cash+gain);save.news=(win?"Победа! ":"Поражение. ")+$"Баланс матча {gain:+0.0;-0.0;0} млн ₽";}
     void StartPlayoffs(){var w=Ranked("Запад");var e=Ranked("Восток");var list=new List<Series>();foreach(var c in new[]{w,e})for(int k=0;k<4;k++)list.Add(new Series{h=c[k],a=c[7-k]});save.series=list.ToArray();save.playoffRound=0;save.news="Регулярный чемпионат завершён. 16 клубов в плей-офф.";}
     void Advance(){
-        var rng=new System.Random(save.seed++);if(save.round<68){var games=Schedule(save.round);for(int j=0;j<games.GetLength(0);j++){int h=games[j,0],a=games[j,1];int[] g=Match(h,a,rng);RecordMatch(h,a,g);ClubReport(h,a,g);}save.round++;if(save.round==68)StartPlayoffs();}
-        else if(save.series!=null&&save.champion<0){foreach(var s in save.series){if(s.hw>=4||s.aw>=4)continue;bool reverse=(s.hw+s.aw)%2==1;int h=reverse?s.a:s.h,a=reverse?s.h:s.a;var g=Match(h,a,rng);if((g[0]>g[1])==(!reverse))s.hw++;else s.aw++;ClubReport(h,a,g);}
+        var rng=new System.Random(save.seed++);if(save.round<68){var games=Schedule(save.round);for(int j=0;j<games.GetLength(0);j++){int h=games[j,0],a=games[j,1];int[] g=Result(h,a,rng);RecordMatch(h,a,g);ClubReport(h,a,g);}save.round++;if(save.round==68)StartPlayoffs();}
+        else if(save.series!=null&&save.champion<0){foreach(var s in save.series){if(s.hw>=4||s.aw>=4)continue;bool reverse=(s.hw+s.aw)%2==1;int h=reverse?s.a:s.h,a=reverse?s.h:s.a;var g=Result(h,a,rng);if((g[0]>g[1])==(!reverse))s.hw++;else s.aw++;ClubReport(h,a,g);}
             if(save.series.All(s=>s.hw>=4||s.aw>=4)){int[] winners=save.series.Select(s=>s.hw>=4?s.h:s.a).ToArray();if(winners.Length==1){save.champion=winners[0];save.news="Чемпион сезона: "+Teams[save.champion].name;save.last=save.news;if(save.champion==save.club)save.cash+=25;}else{var next=new List<Series>();for(int i=0;i<winners.Length;i+=2)next.Add(new Series{h=winners[i],a=winners[i+1]});save.series=next.ToArray();save.playoffRound++;}}}
         save.practiceBonus=0;Store();
     }
     void BeginPractice(){Practice=true;practiceStart=lab.Goals;lab.ConfigureClub(Club,Opponent);}
     public void EndPractice(){if(!Practice)return;int fresh=lab.Goals-practiceStart;if(save.practiceRound!=save.round&&fresh>0){save.practiceBonus=Mathf.Min(3,fresh);save.practiceRound=save.round;save.news="Тренировка завершена: +"+save.practiceBonus+" к атаке на следующий матч.";Store();}Practice=false;Switch(0);}
+
+    bool CanPlay(){if(save.round<68)return true;return save.series!=null&&save.series.Any(s=>(s.h==save.club||s.a==save.club)&&s.hw<4&&s.aw<4);}
+    int[] Result(int h,int a,System.Random rng){
+        if(forcedHome>=0&&(h==save.club||a==save.club)){
+            return h==save.club?new[]{forcedHome,forcedAway,forcedOT?1:0}:new[]{forcedAway,forcedHome,forcedOT?1:0};
+        }
+        return Match(h,a,rng);
+    }
+    void BeginPlayableMatch(){MatchActive=true; var m=lab.gameObject.AddComponent<MatchGame>();m.StartMatch(lab,this,Club,Opponent);}
+    public void CompletePlayableMatch(int goals,int conceded,bool overtime){forcedHome=goals;forcedAway=conceded;forcedOT=overtime;Advance();forcedHome=-1;forcedAway=-1;MatchActive=false;Switch(0);}
+    public void ReturnFromMatch(){MatchActive=false;Switch(0);}
 }

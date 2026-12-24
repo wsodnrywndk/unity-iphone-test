@@ -4,20 +4,26 @@ using UnityEngine.Rendering;
 public sealed class IceLab : MonoBehaviour
 {
     private Rigidbody puck;
+    public Rigidbody Puck => puck;
+    public Camera View => view;
+    public void HidePractice(){if(skaterModel!=null){Destroy(skaterModel);skaterModel=null;}if(goalieModel!=null){Destroy(goalieModel);goalieModel=null;}}
+    public Material ColorMaterial(Color c)=>Mat(c);
+    public void PracticeCamera(){view.transform.position=new Vector3(0,9.7f,-2.9f);view.transform.LookAt(new Vector3(0,0,21f));view.fieldOfView=50;}
     private ClubManager manager;
     private GameObject skaterModel, goalieModel;
     private BoxCollider goalieBlock;
+    private readonly System.Collections.Generic.Dictionary<string,Material> kitMaterials=new System.Collections.Generic.Dictionary<string,Material>();
     public int Goals => goals;
     public void ConfigureClub(ClubManager.Team home, ClubManager.Team away) {
-        if(skaterModel!=null) Destroy(skaterModel); if(goalieModel!=null) Destroy(goalieModel);
-        skaterModel=PlayerModel("skater",home,"home",new Vector3(-1.4f,0,7.0f),0);
-        goalieModel=PlayerModel("goalie",away,"away",new Vector3(0,0,18.8f),180);
+        HidePractice(); PracticeCamera();
+        skaterModel=PlayerModel("skater",home,"home",new Vector3(-1.4f,0,13.0f),0);
+        goalieModel=PlayerModel("goalie",away,"away",new Vector3(0,0,25.7f),180);
         if(goalieModel!=null) {
             goalieBlock=goalieModel.AddComponent<BoxCollider>(); goalieBlock.center=new Vector3(0,.48f,0); goalieBlock.size=new Vector3(.54f,1.05f,.42f); goalieBlock.sharedMaterial=bumper;
         }
         ResetPuck();
     }
-    GameObject PlayerModel(string asset,ClubManager.Team t,string variant,Vector3 position,float yaw) {
+    public GameObject PlayerModel(string asset,ClubManager.Team t,string variant,Vector3 position,float yaw) {
         var source=Resources.Load<GameObject>("KHL/"+asset); if(source==null)return null;
         var parent=new GameObject(asset+" "+t.name);
         var obj=Instantiate(source,parent.transform);
@@ -28,13 +34,20 @@ public sealed class IceLab : MonoBehaviour
         Color main; ColorUtility.TryParseHtmlString(variant=="home"?t.homeColor:t.awayColor,out main);
         Color accent; ColorUtility.TryParseHtmlString(t.accent,out accent);
         Texture2D atlas=Resources.Load<Texture2D>("KHL/"+t.id+"_"+variant+"_atlas");
-        foreach(var rr in renderers){var mats=rr.sharedMaterials;
+        foreach(var rr in renderers){if(rr is SkinnedMeshRenderer skin)skin.updateWhenOffscreen=true;var mats=rr.sharedMaterials;
             for(int i=0;i<mats.Length;i++){var orig=mats[i];string n=orig==null?"":orig.name;Color c=orig!=null&&orig.HasProperty("_Color")?orig.color:new Color(.1f,.14f,.19f);
                 bool torso=n.IndexOf("UniformBody",System.StringComparison.OrdinalIgnoreCase)>=0;
                 if(torso)c=Color.white;
                 else if(n.Contains("Uniform")||n.Contains("Helmet"))c=main;
                 else if(n.Contains("Accent"))c=accent;
-                var m=Mat(c,.32f);if(torso&&atlas!=null)m.SetTexture("_MainTex",atlas);
+                string key=t.id+"_"+variant+"_"+n;
+                if(!kitMaterials.TryGetValue(key,out Material m)){
+                    m=Mat(c,.32f);if(torso&&atlas!=null)m.SetTexture("_MainTex",atlas);
+                    bool fabric=n.Contains("Uniform")||n.Contains("Accent");
+                    bool equipment=n.Contains("Equipment")||n.Contains("Helmet")||n.Contains("Pad");
+                    if(fabric||equipment){string k=fabric?"fabric":"equipment";var nm=Resources.Load<Texture2D>("KHL/"+k+"_normal");var rm=Resources.Load<Texture2D>("KHL/"+k+"_rough");if(nm!=null)m.SetTexture("_BumpMap",nm);if(rm!=null){m.SetTexture("_RoughTex",rm);m.SetFloat("_UseRoughness",1);}m.SetTextureScale("_BumpMap",Vector2.one*3);m.SetTextureScale("_RoughTex",Vector2.one*3);}
+                    kitMaterials[key]=m;
+                }
                 mats[i]=m;
             }rr.sharedMaterials=mats;
         }
@@ -47,8 +60,8 @@ public sealed class IceLab : MonoBehaviour
     private bool dragging, scored;
     private int goals, shots;
     private string status = "DRAG toward the goal to shoot";
-    private const float goalZ = 19.2f;
-    private static readonly Vector3 start = new Vector3(0, .08f, 8.0f);
+    public const float goalZ = 26.65f;
+    private static readonly Vector3 start = new Vector3(0, .08f, 14.0f);
     private PhysicsMaterial sliding, bumper;
 
     private Material Mat(Color color, float smoothness = .3f)
@@ -96,7 +109,7 @@ public sealed class IceLab : MonoBehaviour
     {
         Application.targetFrameRate=60;
         QualitySettings.antiAliasing=2;
-        QualitySettings.shadowDistance=40;
+        QualitySettings.shadowDistance=62; QualitySettings.shadows=ShadowQuality.All;
         Physics.gravity=new Vector3(0,-9.81f,0);
         sliding=new PhysicsMaterial("Ice") { dynamicFriction=.015f,staticFriction=.02f,bounciness=.02f,frictionCombine=PhysicsMaterialCombine.Minimum };
         bumper=new PhysicsMaterial("Board") { dynamicFriction=.015f,staticFriction=.02f,bounciness=.68f,bounceCombine=PhysicsMaterialCombine.Maximum,frictionCombine=PhysicsMaterialCombine.Minimum };
@@ -109,47 +122,51 @@ public sealed class IceLab : MonoBehaviour
         var fill=new GameObject("Arena fill").AddComponent<Light>(); fill.type=LightType.Directional; fill.intensity=.42f; fill.color=new Color(.72f,.85f,1f); fill.transform.rotation=Quaternion.Euler(40,148,0);
         view=new GameObject("Main Camera").AddComponent<Camera>(); view.gameObject.tag="MainCamera"; view.clearFlags=CameraClearFlags.SolidColor; view.backgroundColor=new Color(.045f,.074f,.12f); view.fieldOfView=50; view.nearClipPlane=.12f; view.farClipPlane=100;
         view.transform.position=new Vector3(0,9.7f,-7.9f); view.transform.LookAt(new Vector3(0,0,15.5f));
-        Box("Ice surface",new Vector3(0,-.18f,0),new Vector3(26,.36f,48),ice,true).GetComponent<Collider>().sharedMaterial=sliding;
+        Box("Ice surface",new Vector3(0,-.18f,0),new Vector3(26,.36f,60),ice,true).GetComponent<Collider>().sharedMaterial=sliding;
         for(int s=-1;s<=1;s+=2){
-          Box("Side board",new Vector3(s*13.08f,.57f,0),new Vector3(.18f,1.14f,48),white,true);
-          Box("Side kickplate",new Vector3(s*12.97f,.12f,0),new Vector3(.04f,.24f,48),yellow);
-          Box("Side cap",new Vector3(s*13.08f,1.18f,0),new Vector3(.24f,.08f,48),red);
-          Box("End board",new Vector3(0,.57f,s*24.08f),new Vector3(26.1f,1.14f,.18f),white,true);
-          Box("End kickplate",new Vector3(0,.12f,s*23.97f),new Vector3(26,.24f,.04f),yellow);
-          Box("End cap",new Vector3(0,1.18f,s*24.08f),new Vector3(26.25f,.08f,.24f),red);
+          Box("Side board",new Vector3(s*13.08f,.57f,0),new Vector3(.18f,1.14f,60),white,true);
+          Box("Side kickplate",new Vector3(s*12.97f,.12f,0),new Vector3(.04f,.24f,60),yellow);
+          Box("Side cap",new Vector3(s*13.08f,1.18f,0),new Vector3(.24f,.08f,60),red);
+          Box("End board",new Vector3(0,.57f,s*30.08f),new Vector3(26.1f,1.14f,.18f),white,true);
+          Box("End kickplate",new Vector3(0,.12f,s*29.97f),new Vector3(26,.24f,.04f),yellow);
+          Box("End cap",new Vector3(0,1.18f,s*30.08f),new Vector3(26.25f,.08f,.24f),red);
           for(int i=0;i<5;i++){
-            Box("Stand tier",new Vector3(s*(14.7f+i*1.08f),.43f+i*.59f,0),new Vector3(1.05f,.83f,49.0f),i%2==0?crowd:dark);
+            Box("Stand tier",new Vector3(s*(14.7f+i*1.08f),.43f+i*.59f,0),new Vector3(1.05f,.83f,61.0f),i%2==0?crowd:dark);
           }
-          for(int i=0;i<25;i++) Box("Glass bracket",new Vector3(s*13.08f,1.84f,-24+i*2),new Vector3(.065f,1.35f,.065f),steel);
-          Line(new Vector3(-13,.012f,s*8),new Vector3(13,.012f,s*8),.17f,blue);
-          Line(new Vector3(-13,.012f,s*19.2f),new Vector3(13,.012f,s*19.2f),.055f,red);
-          for(int x=-1;x<=1;x+=2) Ring(x*6.2f,s*13.0f,3.7f,red);
+          for(int i=0;i<31;i++) Box("Glass bracket",new Vector3(s*13.08f,1.84f,-30+i*2),new Vector3(.065f,1.35f,.065f),steel);
+          Line(new Vector3(-13,.012f,s*7.5f),new Vector3(13,.012f,s*7.5f),.17f,blue);
+          Line(new Vector3(-13,.012f,s*goalZ),new Vector3(13,.012f,s*goalZ),.055f,red);
+          for(int x=-1;x<=1;x+=2) Ring(x*6.2f,s*20.0f,3.7f,red);
         }
         Line(new Vector3(-13,.012f,0),new Vector3(13,.012f,0),.12f,red); Ring(0,0,4.1f,blue);
-        var crease=Shape(PrimitiveType.Cylinder,"Goal crease",new Vector3(0,.016f,goalZ-.64f),new Vector3(2.7f,.005f,2.2f),Mat(new Color(.34f,.59f,.82f),.7f),false);
+        BuildNet(1); BuildNet(-1);
+        var p=Shape(PrimitiveType.Cylinder,"Puck",start,new Vector3(.0762f,.0127f,.0762f),black,false);
+        var mesh=p.AddComponent<MeshCollider>(); mesh.sharedMesh=p.GetComponent<MeshFilter>().sharedMesh; mesh.convex=true; mesh.sharedMaterial=sliding;
+        puck=p.AddComponent<Rigidbody>(); puck.mass=.165f; puck.linearDamping=.035f; puck.angularDamping=.09f; puck.collisionDetectionMode=CollisionDetectionMode.ContinuousDynamic; puck.interpolation=RigidbodyInterpolation.Interpolate; puck.constraints=RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationZ;
+        prevZ=start.z;
+        manager=gameObject.AddComponent<ClubManager>();manager.Init(this);
+    }
+    private void BuildNet(int dir){
+        float z=goalZ*dir;
+        var crease=Shape(PrimitiveType.Cylinder,"Goal crease",new Vector3(0,.016f,z-dir*.64f),new Vector3(2.7f,.005f,2.2f),Mat(new Color(.34f,.59f,.82f),.7f),false);
         const float half=.915f, top=1.22f, rear=1.02f, r=.045f;
-        Tube(new Vector3(-half,0,goalZ),new Vector3(-half,top,goalZ),r,red,true);
-        Tube(new Vector3(half,0,goalZ),new Vector3(half,top,goalZ),r,red,true);
-        Tube(new Vector3(-half,top,goalZ),new Vector3(half,top,goalZ),r,red);
+        Tube(new Vector3(-half,0,z),new Vector3(-half,top,z),r,red,true);
+        Tube(new Vector3(half,0,z),new Vector3(half,top,z),r,red,true);
+        Tube(new Vector3(-half,top,z),new Vector3(half,top,z),r,red);
         for(int s=-1;s<=1;s+=2){
-          Tube(new Vector3(s*half,.04f,goalZ),new Vector3(s*half,.04f,goalZ+rear),r,red,true);
-          Tube(new Vector3(s*half,top,goalZ),new Vector3(s*half,.04f,goalZ+rear),.026f,steel);
+          Tube(new Vector3(s*half,.04f,z),new Vector3(s*half,.04f,z+dir*rear),r,red,true);
+          Tube(new Vector3(s*half,top,z),new Vector3(s*half,.04f,z+dir*rear),.026f,steel);
         }
-        Tube(new Vector3(-half,.04f,goalZ+rear),new Vector3(half,.04f,goalZ+rear),r,red,true);
+        Tube(new Vector3(-half,.04f,z+dir*rear),new Vector3(half,.04f,z+dir*rear),r,red,true);
         for(int i=0;i<=16;i++){
           float x=-half+2*half*i/16;
-          Tube(new Vector3(x,top,goalZ),new Vector3(x,.065f,goalZ+rear),.006f,white);
+          Tube(new Vector3(x,top,z),new Vector3(x,.065f,z+dir*rear),.006f,white);
         }
         for(int i=0;i<=12;i++){
           float t=i/12f;
-          Tube(new Vector3(-half,Mathf.Lerp(top,.065f,t),Mathf.Lerp(goalZ,goalZ+rear,t)),new Vector3(half,Mathf.Lerp(top,.065f,t),Mathf.Lerp(goalZ,goalZ+rear,t)),.006f,white);
-          foreach(int s in new[]{-1,1}) Tube(new Vector3(s*half,Mathf.Lerp(top,.065f,t),Mathf.Lerp(goalZ,goalZ+rear,t)),new Vector3(s*half,.065f,Mathf.Lerp(goalZ,goalZ+rear,t)),.006f,white);
+          Tube(new Vector3(-half,Mathf.Lerp(top,.065f,t),Mathf.Lerp(z,z+dir*rear,t)),new Vector3(half,Mathf.Lerp(top,.065f,t),Mathf.Lerp(z,z+dir*rear,t)),.006f,white);
+          foreach(int s in new[]{-1,1}) Tube(new Vector3(s*half,Mathf.Lerp(top,.065f,t),Mathf.Lerp(z,z+dir*rear,t)),new Vector3(s*half,.065f,Mathf.Lerp(z,z+dir*rear,t)),.006f,white);
         }
-        var p=Shape(PrimitiveType.Cylinder,"Puck",start,new Vector3(.152f,.038f,.152f),black,false);
-        var mesh=p.AddComponent<MeshCollider>(); mesh.sharedMesh=p.GetComponent<MeshFilter>().sharedMesh; mesh.convex=true; mesh.sharedMaterial=sliding;
-        puck=p.AddComponent<Rigidbody>(); puck.mass=.165f; puck.linearDamping=.075f; puck.angularDamping=.09f; puck.collisionDetectionMode=CollisionDetectionMode.ContinuousDynamic; puck.interpolation=RigidbodyInterpolation.Interpolate; puck.constraints=RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationZ;
-        prevZ=start.z;
-        manager=gameObject.AddComponent<ClubManager>();manager.Init(this);
     }
     private void Update()
     {
@@ -182,6 +199,7 @@ public sealed class IceLab : MonoBehaviour
     }
     private void FixedUpdate()
     {
+        if(manager!=null&&!manager.Practice)return;
         Vector3 p=puck.position;
         if(!scored && prevZ<goalZ && p.z>=goalZ && Mathf.Abs(p.x)<.84f && p.y<.3f){
             goals++; scored=true; status="GOAL!"; puck.linearVelocity*=.2f;
