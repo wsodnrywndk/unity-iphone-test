@@ -26,7 +26,21 @@ public sealed class MatchGame : MonoBehaviour
     static float Dist(Vector3 a,Vector3 b)=>Flat(a-b).magnitude;
     Vector3 GoalFor(int side)=>new Vector3(0,0,Dir(side)*Goal);
     Skater Human=>players[selected];
+    bool initializing;
+    string initializationError;
     public void StartMatch(IceLab host,ClubManager menu,ClubManager.Team home,ClubManager.Team opponent)
+    {
+        manager=menu; rink=host; font=Resources.Load<Font>("KHL/Russian"); initializing=true;
+        StartCoroutine(InitializeDeferred(host,menu,home,opponent));
+    }
+    System.Collections.IEnumerator InitializeDeferred(IceLab host,ClubManager menu,ClubManager.Team home,ClubManager.Team opponent)
+    {
+        yield return null;
+        try { InitializeMatch(host,menu,home,opponent); }
+        catch(Exception ex){initializationError=ex.GetType().Name+": "+ex.Message;Debug.LogException(ex);Active=false;}
+        initializing=false;
+    }
+    void InitializeMatch(IceLab host,ClubManager menu,ClubManager.Team home,ClubManager.Team opponent)
     {
         rink=host;manager=menu;cam=host.View;puck=host.Puck;user=home;opp=opponent; rink.HidePractice();
         font=Resources.Load<Font>("KHL/Russian");logoA=Resources.Load<Texture2D>("KHL/"+user.id+"_logo");logoB=Resources.Load<Texture2D>("KHL/"+opp.id+"_logo");
@@ -49,9 +63,22 @@ public sealed class MatchGame : MonoBehaviour
                 players[side*6+role]=p;
             }
         }
-        marker=GameObject.CreatePrimitive(PrimitiveType.Cylinder);marker.name="Selected player marker";marker.GetComponent<Collider>().enabled=false;Destroy(marker.GetComponent<Collider>());marker.transform.localScale=new Vector3(1.2f,.005f,1.2f);markerMat=rink.ColorMaterial(new Color(.12f,.85f,.91f));marker.GetComponent<Renderer>().sharedMaterial=markerMat;
-        puckMarker=GameObject.CreatePrimitive(PrimitiveType.Cylinder);puckMarker.GetComponent<Collider>().enabled=false;Destroy(puckMarker.GetComponent<Collider>());puckMarker.transform.localScale=new Vector3(.46f,.004f,.46f);puckMarker.GetComponent<Renderer>().sharedMaterial=rink.ColorMaterial(new Color(.13f,.27f,.39f));
-        Active=true; cam.fieldOfView=49; camAt=Vector3.zero; ResetFaceoff(); 
+        // Position all skaters first; optional visual markers must never block match startup.
+        ResetFaceoff(); cam.fieldOfView=49; camAt=Vector3.zero;
+        marker=TryMarker("Selected player marker",1.2f,new Color(.12f,.85f,.91f));
+        puckMarker=TryMarker("Puck visibility marker",.46f,new Color(.13f,.27f,.39f));
+        Active=true; Debug.Log("MATCH READY: 12 skaters positioned");
+    }
+    GameObject TryMarker(string name,float scale,Color color)
+    {
+        try {
+            var model=new GameObject(name);
+            var source=puck.GetComponent<MeshFilter>();
+            if(source==null||source.sharedMesh==null){Destroy(model);return null;}
+            var mesh=model.AddComponent<MeshFilter>();mesh.sharedMesh=source.sharedMesh;
+            var renderer=model.AddComponent<MeshRenderer>();renderer.sharedMaterial=rink.ColorMaterial(color);
+            model.transform.localScale=new Vector3(scale,.004f,scale);return model;
+        }catch(Exception ex){Debug.LogWarning("Optional marker: "+ex.Message);return null;}
     }
     static Transform Joint(Transform[] ts,string name)=>ts.FirstOrDefault(t=>t.name==name) ?? ts.FirstOrDefault(t=>t.name.StartsWith(name+"."));
     static Quaternion Rest(Transform t)=>t==null?Quaternion.identity:t.localRotation;
@@ -219,7 +246,8 @@ public sealed class MatchGame : MonoBehaviour
     void GoalScored(bool home){message=home?"ГОООЛ!":"ГОЛ СОПЕРНИКА";goalBanner=2.4f;owner=-1;puck.linearVelocity*=.18f;puck.angularVelocity*=.2f;}
     void Finish(){ended=true;message="МАТЧ ЗАВЕРШЁН";puck.linearVelocity=Vector3.zero;foreach(var p in players)p.vel=Vector3.zero;}
     void LateUpdate(){if(!Active)return;Vector3 target=(Flat(puck.position)*.62f+Human.pos*.38f);target.x=Mathf.Clamp(target.x,-4f,4f);target.z=Mathf.Clamp(target.z,-14f,14f);
-        camAt=Vector3.Lerp(camAt,target,1-Mathf.Exp(-Time.deltaTime*3.2f));cam.transform.position=camAt+new Vector3(0,23.0f,-24f);cam.transform.LookAt(camAt+new Vector3(0,0,5.5f));marker.transform.position=Human.pos+new Vector3(0,.026f,0);puckMarker.transform.position=new Vector3(puck.position.x,.024f,puck.position.z);
+        camAt=Vector3.Lerp(camAt,target,1-Mathf.Exp(-Time.deltaTime*3.2f));cam.transform.position=camAt+new Vector3(0,23.0f,-24f);cam.transform.LookAt(camAt+new Vector3(0,0,5.5f));float aspect=(float)Screen.width/Mathf.Max(1,Screen.height);cam.fieldOfView=Mathf.Clamp(49+Mathf.Max(0,1.2f-aspect)*46,49,83);
+        if(marker!=null)marker.transform.position=Human.pos+new Vector3(0,.026f,0);if(puckMarker!=null)puckMarker.transform.position=new Vector3(puck.position.x,.024f,puck.position.z);
     }
     GUIStyle Txt(int size, Color c, TextAnchor align=TextAnchor.MiddleCenter,bool bold=false){GUIStyle s=new GUIStyle(GUI.skin.label){font=font,fontSize=size,alignment=align,fontStyle=bold?FontStyle.Bold:FontStyle.Normal};s.normal.textColor=c;return s;}
     void Fill(Rect r,Color c){var prev=GUI.color;GUI.color=c;GUI.DrawTexture(r,Texture2D.whiteTexture);GUI.color=prev;}
@@ -227,7 +255,16 @@ public sealed class MatchGame : MonoBehaviour
     void Button(Rect r,string s,Color c){Fill(r,c);Label(r,s,Mathf.Clamp((int)(Screen.height*.038f),13,28),white,true);}
     Rect Zone(float x,float y,float w,float h)=>new Rect(Screen.width*x,Screen.height*(1-y-h),Screen.width*w,Screen.height*h);
     void OnGUI(){
-      if(!Active)return;float w=Screen.width,h=Screen.height;int text=Mathf.Clamp((int)(h*.038f),13,28);float barH=h*.11f;Rect score=new Rect(w*.28f,8,w*.44f,barH);
+      if(!Active){
+        if(!initializing&&initializationError==null)return;
+        float sw=Screen.width,sh=Screen.height;int sz=Mathf.Clamp((int)(Mathf.Min(sw,sh)*.034f),15,28);
+        Fill(new Rect(0,0,sw,sh),ui);Label(new Rect(0,sh*.30f,sw,sh*.12f),initializing?"ЗАГРУЗКА МАТЧА":"ОШИБКА ЗАПУСКА",sz+5,cyan,true);
+        if(initializationError!=null){
+            var errorStyle=Txt(sz,white);errorStyle.wordWrap=true;GUI.Label(new Rect(sw*.06f,sh*.44f,sw*.88f,sh*.16f),initializationError,errorStyle);
+            Rect back=new Rect(sw*.20f,sh*.68f,sw*.60f,sh*.10f);Fill(back,cyan);
+            if(GUI.Button(back,"ВЕРНУТЬСЯ В МЕНЮ",Txt(sz,ui,TextAnchor.MiddleCenter,true))){manager.ReturnFromMatch();End();}
+        }return;
+      }float w=Screen.width,h=Screen.height;int text=Mathf.Clamp((int)(h*.038f),13,28);float barH=h*.11f;Rect score=new Rect(w*.28f,8,w*.44f,barH);
       Fill(score,ui);if(logoA!=null)GUI.DrawTexture(new Rect(score.x+8,score.y+4,barH*.9f,barH*.9f),logoA,ScaleMode.ScaleToFit);if(logoB!=null)GUI.DrawTexture(new Rect(score.xMax-barH*.9f-8,score.y+4,barH*.9f,barH*.9f),logoB,ScaleMode.ScaleToFit);
       int clock=Mathf.Max(0,Mathf.CeilToInt((PeriodSeconds-elapsed)*10));string phase=ot?"ОТ":period+" П";
       Label(new Rect(w*.34f,8,w*.32f,barH*.58f),user.code+"  "+userGoals+" : "+oppGoals+"  "+opp.code,text+5,white,true);
@@ -247,5 +284,5 @@ public sealed class MatchGame : MonoBehaviour
       Button(Zone(.63f,.06f,.16f,.17f),"ПАС",ui);Button(Zone(.63f,.27f,.16f,.17f),"ОТБОР",ui);Button(Zone(.82f,.48f,.16f,.13f),"СМЕНА",ui);
       if(shooting){Fill(new Rect(w*.82f,h*.62f,w*.16f,7),ui);Fill(new Rect(w*.82f,h*.62f,w*.16f*Mathf.Clamp01(shotHold/1.1f),7),cyan);}
     }
-    void End(){Active=false;puck.isKinematic=false;foreach(var p in players)if(p!=null&&p.root!=null)Destroy(p.root);Destroy(marker);Destroy(puckMarker);Destroy(this);}
+    void End(){Active=false;if(puck!=null)puck.isKinematic=false;foreach(var p in players)if(p!=null&&p.root!=null)Destroy(p.root);Destroy(marker);Destroy(puckMarker);Destroy(this);}
 }
