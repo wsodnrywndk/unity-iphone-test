@@ -1,4 +1,4 @@
-name: Import KHL Unity sources
+name: Apply MatchGame startup fix
 on:
   push:
     branches: [main]
@@ -7,23 +7,82 @@ on:
 permissions:
   contents: write
 jobs:
-  import-source:
+  startup-fix:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Import playable match v2
+      - name: Patch only the verified MatchGame script
         run: |
           set -euo pipefail
-          unzip -t IceFaceoff-Unity-KHL-v2.zip
-          mkdir -p UnityProject
-          unzip -q -o IceFaceoff-Unity-KHL-v2.zip -d UnityProject
-          test -f UnityProject/Assets/Scripts/MatchGame.cs
-          test -f UnityProject/Assets/Resources/KHL/catalog.json
-          test -f UnityProject/Assets/Resources/KHL/skater.fbx
-          git add UnityProject
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          p=Path('UnityProject/Assets/Scripts/MatchGame.cs')
+          s=p.read_text()
+          if "InitializeDeferred" in s:raise SystemExit(0)
+          old='''    public void StartMatch(IceLab host,ClubManager menu,ClubManager.Team home,ClubManager.Team opponent)
+              {
+                  rink=host;manager=menu;cam=host.View;puck=host.Puck;user=home;opp=opponent; rink.HidePractice();'''
+          new='''    bool initializing;
+              string initializationError;
+              public void StartMatch(IceLab host,ClubManager menu,ClubManager.Team home,ClubManager.Team opponent)
+              {
+                  manager=menu; rink=host; font=Resources.Load<Font>("KHL/Russian"); initializing=true;
+                  StartCoroutine(InitializeDeferred(host,menu,home,opponent));
+              }
+              System.Collections.IEnumerator InitializeDeferred(IceLab host,ClubManager menu,ClubManager.Team home,ClubManager.Team opponent)
+              {
+                  yield return null;
+                  try { InitializeMatch(host,menu,home,opponent); }
+                  catch(Exception ex){initializationError=ex.GetType().Name+": "+ex.Message;Debug.LogException(ex);Active=false;}
+                  initializing=false;
+              }
+              void InitializeMatch(IceLab host,ClubManager menu,ClubManager.Team home,ClubManager.Team opponent)
+              {
+                  rink=host;manager=menu;cam=host.View;puck=host.Puck;user=home;opp=opponent; rink.HidePractice();'''
+          assert old in s
+          s=s.replace(old,new)
+          a=s.index('        marker=GameObject.CreatePrimitive(PrimitiveType.Cylinder);');b=s.index('    static Transform Joint',a)
+          s=s[:a]+'''        // Position all skaters first; optional visual markers must never block match startup.
+                  ResetFaceoff(); cam.fieldOfView=49; camAt=Vector3.zero;
+                  marker=TryMarker("Selected player marker",1.2f,new Color(.12f,.85f,.91f));
+                  puckMarker=TryMarker("Puck visibility marker",.46f,new Color(.13f,.27f,.39f));
+                  Active=true; Debug.Log("MATCH READY: 12 skaters positioned");
+              }
+              GameObject TryMarker(string name,float scale,Color color)
+              {
+                  try {
+                      var model=new GameObject(name);
+                      var source=puck.GetComponent<MeshFilter>();
+                      if(source==null||source.sharedMesh==null){Destroy(model);return null;}
+                      var mesh=model.AddComponent<MeshFilter>();mesh.sharedMesh=source.sharedMesh;
+                      var renderer=model.AddComponent<MeshRenderer>();renderer.sharedMaterial=rink.ColorMaterial(color);
+                      model.transform.localScale=new Vector3(scale,.004f,scale);return model;
+                  }catch(Exception ex){Debug.LogWarning("Optional marker: "+ex.Message);return null;}
+              }
+          '''+s[b:]
+          old='''cam.transform.LookAt(camAt+new Vector3(0,0,5.5f));marker.transform.position=Human.pos+new Vector3(0,.026f,0);puckMarker.transform.position=new Vector3(puck.position.x,.024f,puck.position.z);'''
+          new='''cam.transform.LookAt(camAt+new Vector3(0,0,5.5f));float aspect=(float)Screen.width/Mathf.Max(1,Screen.height);cam.fieldOfView=Mathf.Clamp(49+Mathf.Max(0,1.2f-aspect)*46,49,83);
+                  if(marker!=null)marker.transform.position=Human.pos+new Vector3(0,.026f,0);if(puckMarker!=null)puckMarker.transform.position=new Vector3(puck.position.x,.024f,puck.position.z);'''
+          assert old in s;s=s.replace(old,new)
+          old='''      if(!Active)return;float w=Screen.width,h=Screen.height;int text=Mathf.Clamp((int)(h*.038f),13,28);'''
+          new='''      if(!Active){
+                  if(!initializing&&initializationError==null)return;
+                  float sw=Screen.width,sh=Screen.height;int sz=Mathf.Clamp((int)(Mathf.Min(sw,sh)*.034f),15,28);
+                  Fill(new Rect(0,0,sw,sh),ui);Label(new Rect(0,sh*.30f,sw,sh*.12f),initializing?"ЗАГРУЗКА МАТЧА":"ОШИБКА ЗАПУСКА",sz+5,cyan,true);
+                  if(initializationError!=null){
+                      var errorStyle=Txt(sz,white);errorStyle.wordWrap=true;GUI.Label(new Rect(sw*.06f,sh*.44f,sw*.88f,sh*.16f),initializationError,errorStyle);
+                      Rect back=new Rect(sw*.20f,sh*.68f,sw*.60f,sh*.10f);Fill(back,cyan);
+                      if(GUI.Button(back,"ВЕРНУТЬСЯ В МЕНЮ",Txt(sz,ui,TextAnchor.MiddleCenter,true))){manager.ReturnFromMatch();End();}
+                  }return;
+                }float w=Screen.width,h=Screen.height;int text=Mathf.Clamp((int)(h*.038f),13,28);'''
+          assert old in s;s=s.replace(old,new)
+          s=s.replace('void End(){Active=false;puck.isKinematic=false;','void End(){Active=false;if(puck!=null)puck.isKinematic=false;')
+          p.write_text(s)
+          PYCODE
+          git add UnityProject/Assets/Scripts/MatchGame.cs
           if git diff --cached --quiet; then exit 0; fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -m 'Import playable Unity match and skinned hockey models v2'
+          git commit -m 'Fix match initialization and optional markers'
           git push origin HEAD:main
